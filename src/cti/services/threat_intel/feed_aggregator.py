@@ -8,7 +8,6 @@ import asyncio
 import codecs
 import encodings
 import hashlib
-import io
 import json
 import logging
 import math
@@ -24,12 +23,13 @@ from datetime import datetime, timedelta
 from encodings.aliases import aliases as codec_aliases
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import Any
 from urllib.parse import urljoin
 
-import feedparser
 import httpx
+
+from cti.services.threat_intel import feed_sandbox
 
 
 class FeedAggregatorError(Exception):
@@ -219,6 +219,11 @@ class FeedAggregator:
         self.setup_logging()
         self.state_file = Path(self.config.get("state_file", "feed_state.json"))
         self.state = self._load_state()
+        self._cancelled = Event()
+
+    def cancel(self) -> None:
+        """Stop parsing, from any thread. The aggregation then fails its remaining feeds."""
+        self._cancelled.set()
 
     def _load_config(self, config_path: str) -> dict[str, Any]:
         """Load configuration from JSON file; env ``NVD_API_KEY`` overrides empty keys."""
@@ -409,17 +414,11 @@ class FeedAggregator:
         return self._fetch_response(url, params=params, headers=headers, timeout=timeout)[0]
 
     def _parse_feed(self, url: str) -> Any:
-        """Fetch and parse a feed.
-
-        feedparser treats ``bytes`` as a path to open, so the body is always
-        wrapped in a stream, as UTF-8 so that no charset of the server's choosing
-        reaches it. Parsing itself has no time limit: some feedparser and expat
-        paths are superlinear in the size of a hostile document.
-        """
+        """Fetch a feed and parse it, as UTF-8, in a child process with a time limit."""
+        if self._cancelled.is_set():
+            raise feed_sandbox.FeedParseCancelledError
         body, content_type = self._fetch_response(url)
-        response_headers = {"content-type": "application/xml; charset=utf-8"}
-        document = io.BytesIO(_decode_feed(body, content_type))
-        return feedparser.parse(document, response_headers=response_headers)
+        return feed_sandbox.parse(_decode_feed(body, content_type), self._cancelled)
 
     def _generate_item_id(self, item: dict[str, Any]) -> str:
         """Generate unique ID for an item"""
