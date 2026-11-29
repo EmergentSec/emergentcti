@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -276,3 +276,59 @@ async def test_provider_stop_signal_marks_truncation(
     httpx_mock.add_response(url=url, json=payload)
     result = await adapter.complete(FAKE_KEY, "test-model", "prompt", 1024)  # type: ignore[attr-defined]
     assert result.truncated is truncated
+
+
+async def test_anthropic_context_window_stop_is_truncated(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.anthropic.com/v1/messages",
+        json={"stop_reason": "model_context_window_exceeded", "content": [{"text": "partial"}]},
+    )
+    result = await AnthropicAdapter().complete(FAKE_KEY, "claude-test", "prompt", 1024)
+    assert result.truncated
+
+
+@pytest.mark.parametrize(
+    ("adapter", "url"),
+    [
+        (OpenAiAdapter(), "https://api.openai.com/v1/chat/completions"),
+        (OpenRouterAdapter(), "https://openrouter.ai/api/v1/chat/completions"),
+        (XAiAdapter(), "https://api.x.ai/v1/chat/completions"),
+    ],
+)
+async def test_chat_stop_signal_ignores_anthropic_field(
+    httpx_mock: HTTPXMock, adapter: Any, url: str
+) -> None:
+    httpx_mock.add_response(
+        url=url,
+        json={
+            "stop_reason": None,
+            "choices": [{"finish_reason": "length", "message": {"content": "partial"}}],
+        },
+    )
+    assert (await adapter.complete(FAKE_KEY, "test-model", "prompt", 1024)).truncated
+
+
+async def test_anthropic_stop_signal_ignores_chat_field(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url="https://api.anthropic.com/v1/messages",
+        json={"stop_reason": "end_turn", "choices": [{"finish_reason": "length"}]},
+    )
+    result = await AnthropicAdapter().complete(FAKE_KEY, "claude-test", "prompt", 1024)
+    assert not result.truncated
+
+
+@pytest.mark.parametrize("signal", [None, [], {}, 5, "unheard_of"])
+@pytest.mark.parametrize(
+    ("adapter", "url"),
+    [
+        (AnthropicAdapter(), "https://api.anthropic.com/v1/messages"),
+        (OpenAiAdapter(), "https://api.openai.com/v1/chat/completions"),
+    ],
+)
+async def test_malformed_stop_signal_is_not_an_error(
+    httpx_mock: HTTPXMock, adapter: Any, url: str, signal: object
+) -> None:
+    httpx_mock.add_response(
+        url=url, json={"stop_reason": signal, "choices": [{"finish_reason": signal}]}
+    )
+    assert not (await adapter.complete(FAKE_KEY, "test-model", "prompt", 1024)).truncated
