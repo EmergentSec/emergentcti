@@ -239,3 +239,40 @@ async def test_inference_uses_only_fixed_bounded_prompt(httpx_mock: HTTPXMock) -
         "max_completion_tokens": 16,
         "messages": [{"role": "user", "content": INFERENCE_PROMPT}],
     }
+
+
+@pytest.mark.parametrize(
+    ("adapter", "url", "stop_field", "stop_value"),
+    [
+        (AnthropicAdapter(), "https://api.anthropic.com/v1/messages", "stop_reason", "max_tokens"),
+        (OpenAiAdapter(), "https://api.openai.com/v1/chat/completions", "finish_reason", "length"),
+        (
+            OpenRouterAdapter(),
+            "https://openrouter.ai/api/v1/chat/completions",
+            "finish_reason",
+            "length",
+        ),
+        (XAiAdapter(), "https://api.x.ai/v1/chat/completions", "finish_reason", "length"),
+    ],
+)
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_provider_stop_signal_marks_truncation(
+    httpx_mock: HTTPXMock,
+    adapter: object,
+    url: str,
+    stop_field: str,
+    stop_value: str,
+    truncated: bool,
+) -> None:
+    payload = (
+        {"content": [{"text": "partial"}], stop_field: stop_value if truncated else "end_turn"}
+        if stop_field == "stop_reason"
+        else {
+            "choices": [
+                {"message": {"content": "partial"}, stop_field: stop_value if truncated else "stop"}
+            ]
+        }
+    )
+    httpx_mock.add_response(url=url, json=payload)
+    result = await adapter.complete(FAKE_KEY, "test-model", "prompt", 1024)  # type: ignore[attr-defined]
+    assert result.truncated is truncated

@@ -123,6 +123,7 @@ class AdapterUsage:
     input_tokens: int | None
     output_tokens: int | None
     text: str | None = None
+    truncated: bool = False
 
 
 def _token_count(value: object) -> int | None:
@@ -280,12 +281,23 @@ class AiProviderAdapter(ABC):
                 make_ai_error(AiErrorCategory.PROVIDER_ERROR), status_code=response.status_code
             )
         usage = parse_usage(payload, input_field, output_field)
+        if "stop_reason" in payload:
+            truncated = payload["stop_reason"] == "max_tokens"
+        else:
+            choices = payload.get("choices")
+            truncated = (
+                isinstance(choices, list)
+                and bool(choices)
+                and isinstance(choices[0], dict)
+                and choices[0].get("finish_reason") == "length"
+            )
         if not extract_text:
-            return usage
+            return AdapterUsage(usage.input_tokens, usage.output_tokens, truncated=truncated)
         return AdapterUsage(
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             text=extract_completion_text(payload),
+            truncated=truncated,
         )
 
 

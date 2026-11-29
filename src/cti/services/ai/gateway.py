@@ -88,7 +88,9 @@ logger = logging.getLogger(__name__)
 
 #: A ``reserved`` record older than this is presumed orphaned (process crash):
 #: it stops counting toward concurrency but its reservation still counts as spend.
-STALE_RESERVATION_AFTER = timedelta(seconds=REQUEST_TIMEOUT_SECONDS + 60)
+STALE_RESERVATION_AFTER = timedelta(
+    seconds=max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60
+)
 RATE_WINDOW = timedelta(seconds=60)
 #: Extra input tokens allowed for per-message framing in the reservation bound.
 INPUT_TOKEN_OVERHEAD = 64
@@ -161,6 +163,7 @@ class InferenceOutcome:
     cost_usd: Decimal | None = None
     cost_source: CostSource = CostSource.UNKNOWN
     text: str | None = None
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -702,4 +705,5 @@ async def run_inference(
         cost_usd=cost,
         cost_source=CostSource.ESTIMATED if cost is not None else CostSource.UNKNOWN,
         text=usage.text,
+        truncated=usage.truncated,
     )

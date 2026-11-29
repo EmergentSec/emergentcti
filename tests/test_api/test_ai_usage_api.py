@@ -504,7 +504,7 @@ async def test_usage_report_totals_breakdowns_and_unknowns(
         "end": "2026-12-01T00:00:00Z",
         "timezone": "UTC",
     }
-    assert body["actions_in_scope"] == ["inference_test"]
+    assert body["actions_in_scope"] == ["inference_test", "threat_research", "report_write"]
     assert body["guarantee"] == "local_estimate_only"
     assert body["totals"] == {
         "requests": 5,

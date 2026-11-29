@@ -19,9 +19,9 @@ must deviate, ask the coordinator first.
 
 - **Period**: a calendar month in **UTC**, `[YYYY-MM-01T00:00Z, next month)`. A record belongs to
   the period of its `started_at`. The API always states `timezone: "UTC"`.
-- **In-scope actions** (`AiAction` enum): `inference_test`. Report generation (#12) will add
-  `report_generation` later. Model catalog refreshes and credential checks are out of scope and
-  are never recorded.
+- **In-scope actions** (`AiAction` enum): `inference_test`, `threat_research`, and
+  `report_write`. Model catalog refreshes and credential checks are out of scope and are never
+  recorded.
 - **Unknown is never zero.** Missing token counts or cost are `null` in the DB and the API, and
   the UI shows "Unknown". Totals carry `*_unknown_requests` counts beside sums of known values.
 - **Provider-reported vs estimated.** Token counts come only from the provider response
@@ -51,7 +51,7 @@ Numeric(12,6), >= 0; updated_at. Pricing is admin-entered only. No built-in pric
 
 `ai_usage_records`:
 - id uuid PK; actor_user_id nullable FK users (SET NULL); actor_label String (copied, as audit does)
-- action ('inference_test'); provider; model String(255)
+- action ('inference_test' | 'threat_research' | 'report_write'); provider; model String(255)
 - status: 'reserved' | 'succeeded' | 'failed' | 'cancelled'
 - billable: 'no' | 'yes' | 'unknown'. A request rejected before dispatch is never recorded.
   Provider 401/403/404/400 = 'no'; success = 'yes'; timeout, network error after send, 5xx,
@@ -69,8 +69,9 @@ Numeric(12,6), >= 0; updated_at. Pricing is admin-entered only. No built-in pric
 - otherwise 0 (billable 'no').
 That is conservative and never double counts: each record contributes exactly one number.
 
-**Stale reservations**: a `reserved` record older than `REQUEST_TIMEOUT_SECONDS + 60s` (process
-crash) stops counting toward concurrency but still counts its `reserved_usd` toward spend.
+**Stale reservations**: a `reserved` record older than the longest permitted dispatch timeout
+plus 60 seconds (`max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60`; process crash)
+stops counting toward concurrency but still counts its `reserved_usd` toward spend.
 The usage API shows it as status `reserved` with `stale: true`.
 
 ## T1: the gateway (`cti/services/ai/gateway.py`)
@@ -90,9 +91,12 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    `max_output_tokens` as the provider's max-tokens parameter so the bound holds.
 3. **Dispatch** outside any DB transaction. Adapters' `inference_test` (and a new generic
    `complete(api_key, model, prompt, max_output_tokens) -> AdapterUsage`) return
-   `AdapterUsage(input_tokens: int | None, output_tokens: int | None)` parsed from the provider's
+   `AdapterUsage(input_tokens: int | None, output_tokens: int | None, truncated: bool = False)`
+   parsed from the provider's
    `usage` object (Anthropic `input_tokens`/`output_tokens`; OpenAI, xAI and OpenRouter
-   `prompt_tokens`/`completion_tokens`). Invalid or missing values give None.
+   `prompt_tokens`/`completion_tokens`). Invalid or missing values give None. The adapter sets
+   `truncated` from the provider's stop signal. A truncated completion remains succeeded and
+   billable; the caller decides whether to use its text.
 4. **Reconcile** in a new transaction: set status, billable, tokens, cost_usd (only when both
    token counts are known and the model is priced), latency and completed_at. On
    `asyncio.CancelledError`, reconcile as `cancelled`/`unknown` in a shielded task, then re-raise.
@@ -118,7 +122,7 @@ New `AiErrorCategory` values: `budget_exceeded`, `concurrency_limit`, `local_rat
 - `GET /usage?month=YYYY-MM` (default: current UTC month) →
   ```json
   {"period":{"month":"2026-11","start":"…Z","end":"…Z","timezone":"UTC"},
-   "actions_in_scope":["inference_test"],
+   "actions_in_scope":["inference_test","threat_research","report_write"],
    "guarantee":"local_estimate_only",
    "totals": UsageTotals,
    "budget":{"monthly_budget_usd":"10.0000"|null,"committed_usd":"…","remaining_usd":"…"|null},

@@ -23,7 +23,12 @@ from cti.models.ai_usage import AiAction, AiModelPricing, AiUsagePolicy, AiUsage
 from cti.models.audit import ActorType
 from cti.schemas.ai import AiErrorCategory
 from cti.services.ai import gateway
-from cti.services.ai.base import INFERENCE_PROMPT, AdapterUsage, AiAdapterError
+from cti.services.ai.base import (
+    COMPLETION_TIMEOUT_SECONDS,
+    INFERENCE_PROMPT,
+    AdapterUsage,
+    AiAdapterError,
+)
 from cti.services.ai.outbound_types import ApprovedOutbound, OutboundRef
 from cti.services.audit import Actor
 
@@ -611,6 +616,41 @@ async def test_fresh_reservation_still_holds_concurrency(
     with pytest.raises(gateway.GatewayRejectionError) as caught:
         await run()
     assert caught.value.error.category == AiErrorCategory.CONCURRENCY_LIMIT
+
+
+async def test_live_long_completion_reservation_holds_concurrency(
+    db_session: AsyncSession, configured: None, clock: list[datetime]
+) -> None:
+    await set_price(db_session)
+    await set_policy(db_session, max_concurrent_requests=1)
+    await add_record(
+        db_session,
+        status="reserved",
+        billable="unknown",
+        action=AiAction.THREAT_RESEARCH,
+        started_at=NOW - timedelta(seconds=COMPLETION_TIMEOUT_SECONDS - 1),
+    )
+    with pytest.raises(gateway.GatewayRejectionError) as caught:
+        await run()
+    assert caught.value.error.category == AiErrorCategory.CONCURRENCY_LIMIT
+
+
+async def test_truncated_completion_is_succeeded_and_billable(
+    db_session: AsyncSession, configured: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    httpx_mock.add_response(
+        url=CHAT_URL,
+        json={
+            "choices": [{"finish_reason": "length", "message": {"content": SENTINEL}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1024},
+        },
+    )
+    outcome = await run()
+    assert outcome.ok and outcome.truncated
+    row = (await records(db_session))[0]
+    assert row.status == "succeeded"
+    assert row.billable == "yes"
 
 
 # ── pre-dispatch failures release the reservation ──────────────────────────
