@@ -13,7 +13,8 @@ Every billable provider call goes through :func:`run_inference`, which:
    the monthly budget. A rejection raises :class:`GatewayRejectionError` and writes
    no usage record. Admission inserts a ``reserved`` record and commits.
 2. **Dispatches** outside any database transaction, to exactly the requested
-   provider and model, once. Nothing here retries or falls back.
+   provider and model, once, within a wall-clock limit. Nothing here retries or
+   falls back.
 3. **Reconciles** in a new transaction, exactly once per record: the
    ``UPDATE`` only matches while ``status = 'reserved'``. Cancellation is
    reconciled as ``cancelled``/``unknown`` in a shielded task before the
@@ -86,9 +87,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Added to an action's timeout to bound its whole dispatch. The grace lets the
+#: adapter's own timeout fire first, which knows whether anything was sent. It
+#: must stay below the 60 seconds in :data:`STALE_RESERVATION_AFTER`.
+DISPATCH_GRACE_SECONDS = 5.0
 #: A ``reserved`` record older than this is presumed orphaned (process crash):
 #: it stops counting toward concurrency but its reservation still counts as spend.
-STALE_RESERVATION_AFTER = timedelta(seconds=REQUEST_TIMEOUT_SECONDS + 60)
+STALE_RESERVATION_AFTER = timedelta(
+    seconds=max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60
+)
 RATE_WINDOW = timedelta(seconds=60)
 #: Extra input tokens allowed for per-message framing in the reservation bound.
 INPUT_TOKEN_OVERHEAD = 64
@@ -149,6 +156,7 @@ class InferenceOutcome:
     was sent (the reservation was released before dispatch).
 
     ``text`` is in-memory only: usage records never store prompts or responses.
+    ``truncated`` is the adapter's; see :class:`AdapterUsage` for what it misses.
     """
 
     ok: bool
@@ -161,6 +169,7 @@ class InferenceOutcome:
     cost_usd: Decimal | None = None
     cost_source: CostSource = CostSource.UNKNOWN
     text: str | None = None
+    truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -582,6 +591,12 @@ def _decrypt_api_key(credentials_encrypted: bytes) -> str:
     return api_key
 
 
+def _dispatch_timeout(action: AiAction) -> float:
+    if action in {AiAction.THREAT_RESEARCH, AiAction.REPORT_WRITE}:
+        return COMPLETION_TIMEOUT_SECONDS
+    return REQUEST_TIMEOUT_SECONDS
+
+
 # ── Entry point ────────────────────────────────────────────────────────────
 
 
@@ -650,25 +665,31 @@ async def run_inference(
             error_category=error_category,
         )
 
+    # Adapter timeouts apply per network operation, so a slow response could
+    # outlast them indefinitely. This bounds the whole dispatch.
+    timeout = _dispatch_timeout(action)
     started = perf_counter()
     try:
-        if action == AiAction.INFERENCE_TEST:
-            raw_usage = await provider_adapter.inference_test(
-                api_key, model, max_output_tokens=admitted.max_output_tokens
-            )
-        else:
-            timeout = (
-                COMPLETION_TIMEOUT_SECONDS
-                if action in {AiAction.THREAT_RESEARCH, AiAction.REPORT_WRITE}
-                else REQUEST_TIMEOUT_SECONDS
-            )
-            raw_usage = await provider_adapter.complete(
-                api_key,
-                model,
-                prompt,
-                admitted.max_output_tokens,
-                timeout=timeout,
-            )
+        async with asyncio.timeout(timeout + DISPATCH_GRACE_SECONDS):
+            if action == AiAction.INFERENCE_TEST:
+                raw_usage = await provider_adapter.inference_test(
+                    api_key, model, max_output_tokens=admitted.max_output_tokens
+                )
+            else:
+                raw_usage = await provider_adapter.complete(
+                    api_key, model, prompt, admitted.max_output_tokens, timeout=timeout
+                )
+    except TimeoutError:
+        latency_ms = round((perf_counter() - started) * 1000)
+        await _shielded(
+            settle(UsageStatus.FAILED, Billable.UNKNOWN, None, latency_ms, AiErrorCategory.TIMEOUT)
+        )
+        return InferenceOutcome(
+            ok=False,
+            error=make_ai_error(AiErrorCategory.TIMEOUT),
+            latency_ms=None,
+            record_id=record_id,
+        )
     except AiAdapterError as exc:
         latency_ms = round((perf_counter() - started) * 1000)
         await _shielded(
@@ -702,4 +723,5 @@ async def run_inference(
         cost_usd=cost,
         cost_source=CostSource.ESTIMATED if cost is not None else CostSource.UNKNOWN,
         text=usage.text,
+        truncated=usage.truncated,
     )

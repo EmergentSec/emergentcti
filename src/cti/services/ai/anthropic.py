@@ -16,6 +16,10 @@ class AnthropicAdapter(AiProviderAdapter):
     # The Messages API requires ``max_tokens`` (it has no other name).
     _MAX_TOKENS_FIELD = "max_tokens"
 
+    def _is_truncated(self, payload: dict[str, object]) -> bool:
+        # A tuple, not a set: an unexpected list or object must not raise.
+        return payload.get("stop_reason") in ("max_tokens", "model_context_window_exceeded")
+
     @staticmethod
     def _headers(api_key: str) -> dict[str, str]:
         return {

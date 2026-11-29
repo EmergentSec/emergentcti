@@ -118,11 +118,18 @@ class AdapterUsage:
 
     ``text`` is the completion body when the adapter extracted one. Inference
     tests may leave it ``None``; the gateway never persists it.
+
+    ``truncated`` is True only when the provider reported that generation stopped
+    at a length limit (output tokens or context window). False does not mean the
+    text is complete: it does not cover a content filter (``content_filter``), a
+    refusal, a paused turn, tool calls, a provider error mid-generation, or a
+    missing or unrecognized stop signal.
     """
 
     input_tokens: int | None
     output_tokens: int | None
     text: str | None = None
+    truncated: bool = False
 
 
 def _token_count(value: object) -> int | None:
@@ -172,6 +179,16 @@ class AiProviderAdapter(ABC):
     #: The request-body field that caps generated tokens. Chat-completions
     #: providers that deprecate ``max_tokens`` override this.
     _MAX_TOKENS_FIELD: str = "max_tokens"
+
+    def _is_truncated(self, payload: dict[str, object]) -> bool:
+        """Read the OpenAI-style finish signal; Anthropic overrides this."""
+        choices = payload.get("choices")
+        return (
+            isinstance(choices, list)
+            and bool(choices)
+            and isinstance(choices[0], dict)
+            and choices[0].get("finish_reason") == "length"
+        )
 
     @property
     def host(self) -> str:
@@ -280,12 +297,14 @@ class AiProviderAdapter(ABC):
                 make_ai_error(AiErrorCategory.PROVIDER_ERROR), status_code=response.status_code
             )
         usage = parse_usage(payload, input_field, output_field)
+        truncated = self._is_truncated(payload)
         if not extract_text:
-            return usage
+            return AdapterUsage(usage.input_tokens, usage.output_tokens, truncated=truncated)
         return AdapterUsage(
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             text=extract_completion_text(payload),
+            truncated=truncated,
         )
 
 
