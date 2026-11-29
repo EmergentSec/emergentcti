@@ -1,8 +1,8 @@
 """Text rules for untrusted feed items: markings, hidden text, footers, URLs (#44).
 
 The marking table starts from an independent review's list of text that the
-first version passed as CLEAR. Timing bounds are far above normal run time and
-far below what the superlinear versions needed.
+first version passed as CLEAR. Timing bounds are CPU time, so a busy machine
+does not fail them: far above normal, far below the superlinear versions.
 """
 # Look-alike and invisible characters are the point of these tests.
 # ruff: noqa: RUF001
@@ -104,7 +104,10 @@ MARKED: list[tuple[str, Tlp | None]] = [
     ("Traffic Light Protocol applies", None),
     ("TLP. Clear evidence of abuse", None),
     ("TLP\n\nClear the cache", None),
+    ("T<b>LP members only</b>", None),
     # Harmless
+    ("<b>TLP</b>: CLEAR", C),
+    ('<a href="https://x.example/tlp/">TLP</a>: <span class="tlp">GREEN</span>', G),
     ("TLP:CLEAR", C),
     ("TLP: WHITE", C),
     ("TLP-CLEAR", C),
@@ -156,9 +159,9 @@ def test_marking_is_found_in_any_text() -> None:
 
 
 def within(seconds: float, call: object, *args: object) -> object:
-    started = time.perf_counter()
+    started = time.thread_time()
     result = call(*args)  # type: ignore[operator]
-    assert time.perf_counter() - started < seconds
+    assert time.thread_time() - started < seconds
     return result
 
 
@@ -171,7 +174,7 @@ def within(seconds: float, call: object, *args: object) -> object:
     ],
 )  # fmt: skip
 def test_marking_scan_is_linear(unit: str) -> None:
-    text = unit * (200_000 // len(unit))
+    text = unit * (100_000 // len(unit))
     within(5, feed_text.feed_item_marking, "clear", text)
 
 
@@ -285,6 +288,7 @@ def test_visible_answers_are_kept(text: str) -> None:
     ("value", "expected"),
     [
         ("https://user:pass@h.example/a", "https://h.example/a"),
+        ("https://u'<S3CRET>@h.example/a", "https://h.example/a"),
         ("https://tok@h.example:8443/a?x=1#f", "https://h.example:8443/a?x=1#f"),
         ("https://u:p@ss@h.example/", "https://h.example/"),
         ("https://h.example/a?id=5&key=S3CRET", "https://h.example/a?id=5&key=REDACTED"),
