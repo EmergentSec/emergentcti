@@ -5,6 +5,8 @@ Monitors threat intel feeds, CVEs, and vendor advisories
 """
 
 import asyncio
+import codecs
+import encodings
 import hashlib
 import io
 import json
@@ -19,6 +21,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import suppress
 from datetime import datetime, timedelta
+from encodings.aliases import aliases as codec_aliases
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock, Thread
@@ -35,22 +38,26 @@ class FeedAggregatorError(Exception):
 
 def _finite_number(value: Any) -> int | float | None:
     """``value`` when it is a usable number (JSON allows NaN and Infinity), else None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:  # An integer too large for a float.
+        return None
 
 
 @lru_cache(maxsize=8)
 def _secret_pattern(secret: str) -> re.Pattern[str]:
-    """Match ``secret`` with any of its characters percent-encoded (or ``+`` for a space)."""
+    """Match ``secret`` in any case, any character percent-encoded once or repeatedly."""
     parts = []
     for char in secret:
-        encoded = "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
-        options = [re.escape(char), f"(?i:{encoded})"]
+        # Encoding "%2D" again gives "%252D", then "%25252D".
+        encoded = "".join(f"%(?:25)*{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        options = [re.escape(char), encoded]
         if char == " ":
-            options.append(r"\+")
+            options += [r"\+", "%(?:25)*2B"]
         parts.append(f"(?:{'|'.join(options)})")
-    return re.compile("".join(parts))
+    return re.compile("".join(parts), re.IGNORECASE)
 
 
 class _RedactSecretsFilter(logging.Filter):
@@ -89,6 +96,107 @@ class _RedactSecretsFilter(logging.Filter):
 
 _HTTP_LOG_FILTER = _RedactSecretsFilter()
 
+#: Codecs a feed may name: ordinary text encodings that decode in linear time.
+#: Notably absent: punycode (quadratic), idna, utf-7 and the escape codecs.
+_FEED_CODECS = frozenset(
+    """
+    ascii utf_8 utf_8_sig utf_16 utf_16_be utf_16_le utf_32 utf_32_be utf_32_le
+    latin_1 iso8859_2 iso8859_3 iso8859_4 iso8859_5 iso8859_6 iso8859_7 iso8859_8
+    iso8859_9 iso8859_10 iso8859_11 iso8859_13 iso8859_14 iso8859_15 iso8859_16
+    cp1250 cp1251 cp1252 cp1253 cp1254 cp1255 cp1256 cp1257 cp1258
+    cp037 cp437 cp850 cp852 cp855 cp866 cp874 koi8_r koi8_t koi8_u kz1048 ptcp154
+    mac_cyrillic mac_greek mac_latin2 mac_roman mac_turkish tis_620
+    big5 big5hkscs cp950 gb18030 gbk hz cp949 euc_kr johab iso2022_kr
+    cp932 euc_jis_2004 euc_jisx0213 euc_jp shift_jis shift_jis_2004 shift_jisx0213
+    iso2022_jp iso2022_jp_1 iso2022_jp_2 iso2022_jp_2004 iso2022_jp_3 iso2022_jp_ext
+    """.split()  # noqa: SIM905
+)
+#: Leading bytes that identify an encoding, and how many of them to drop. UTF-32
+#: comes first: its little-endian mark starts with the UTF-16 one.
+_FEED_MARKS = (
+    (codecs.BOM_UTF32_BE, "utf_32_be", 4),
+    (codecs.BOM_UTF32_LE, "utf_32_le", 4),
+    (codecs.BOM_UTF16_BE, "utf_16_be", 2),
+    (codecs.BOM_UTF16_LE, "utf_16_le", 2),
+    (codecs.BOM_UTF8, "utf_8", 3),
+    # "<?xm" without a byte order mark.
+    (b"\x4c\x6f\xa7\x94", "cp037", 0),
+    (b"\x00<\x00?", "utf_16_be", 0),
+    (b"<\x00?\x00", "utf_16_le", 0),
+    (b"\x00\x00\x00<", "utf_32_be", 0),
+    (b"<\x00\x00\x00", "utf_32_le", 0),
+)
+_DECLARED_ENCODING = re.compile(
+    r"""<\?xml[^>]{0,200}?\sencoding\s{0,9}=\s{0,9}["']([\w.:-]{1,40})["']""", re.ASCII
+)
+#: Ends in a newline because feedparser searches the first line with a regex
+#: whose cost is cubic in that line's length.
+_XML_DECLARATION = b"<?xml version='1.0' encoding='utf-8'?>\n"
+
+
+def _feed_codec(name: str) -> str | None:
+    """The allowed codec ``name`` means, without asking the codec registry."""
+    if len(name) > 40 or not name.isascii():
+        return None
+    normalized = encodings.normalize_encoding(name.lower()).replace(".", "_")
+    codec = codec_aliases.get(normalized, normalized)
+    if codec == "gb2312":
+        codec = "gb18030"  # A superset, as feedparser does.
+    return codec if codec in _FEED_CODECS else None
+
+
+def _decode_feed(body: bytes, content_type: str | None) -> bytes:
+    """Re-encode a feed as UTF-8, with a declaration that says so.
+
+    feedparser would pass any codec name the server sends to ``bytes.decode``, and
+    some codecs take quadratic time. Given UTF-8 declared everywhere it looks, it
+    has no choice to make. Candidates keep feedparser's (RFC 3023) order; names
+    outside :data:`_FEED_CODECS` are skipped, so such a feed falls back.
+    """
+    mark = None
+    for prefix, codec, length in _FEED_MARKS:
+        if body.startswith(prefix):
+            mark, body = codec, body[length:]
+            break
+
+    head = body[:1024].decode(mark or "latin_1", "ignore")
+    match = _DECLARED_ENCODING.match(head)
+    declared = _feed_codec(match[1]) if match else None
+    if declared is not None and declared.startswith(("utf_16", "utf_32")):
+        declared = mark  # Contradicted by a declaration that could be read without it.
+
+    mime, *parameters = (content_type or "").split(";")
+    mime = mime.strip().lower()
+    charset = None
+    for parameter in parameters:
+        name, _, value = parameter.partition("=")
+        if name.strip().lower() == "charset":
+            charset = _feed_codec(value.strip().strip("\"'"))
+    if charset in {"utf_16", "utf_32"}:
+        charset = mark or charset  # Names no byte order; the mark was removed.
+    is_text = mime.startswith("text/")
+    if is_text:
+        charset = charset or "ascii"
+    elif not (mime.startswith("application/xml") or mime.endswith("+xml")):
+        charset = None
+
+    text = None
+    for candidate in (charset, declared, mark, "utf_8", "cp1252"):
+        if candidate is None:
+            continue
+        try:
+            text = body.decode(candidate)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = body.decode("iso8859_2")  # Defined for every byte.
+
+    if text.startswith("<?xml"):
+        end = text.find(">")
+        text = text[end + 1 :] if end >= 0 else text
+    return _XML_DECLARATION + text.encode("utf-8", "replace")
+
 
 class FeedAggregator:
     MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -100,6 +208,8 @@ class FeedAggregator:
     FETCH_ABANDON_GRACE_SECONDS = 1.0
     #: Wall-clock limit shared by all per-CVE MSRC lookups of one run.
     MSRC_LOOKUP_BUDGET_SECONDS = 30.0
+    #: Wall-clock limit for one of them, so that one hung lookup leaves room for others.
+    MSRC_LOOKUP_TIMEOUT_SECONDS = 5.0
     #: Deeper nesting in an item (its ``raw`` provider data) is cut off.
     MAX_ITEM_DEPTH = 32
 
@@ -302,11 +412,14 @@ class FeedAggregator:
         """Fetch and parse a feed.
 
         feedparser treats ``bytes`` as a path to open, so the body is always
-        wrapped in a stream. Only the content type is passed on, for its charset.
+        wrapped in a stream, as UTF-8 so that no charset of the server's choosing
+        reaches it. Parsing itself has no time limit: some feedparser and expat
+        paths are superlinear in the size of a hostile document.
         """
         body, content_type = self._fetch_response(url)
-        response_headers = {"content-type": content_type} if content_type else {}
-        return feedparser.parse(io.BytesIO(body), response_headers=response_headers)
+        response_headers = {"content-type": "application/xml; charset=utf-8"}
+        document = io.BytesIO(_decode_feed(body, content_type))
+        return feedparser.parse(document, response_headers=response_headers)
 
     def _generate_item_id(self, item: dict[str, Any]) -> str:
         """Generate unique ID for an item"""
@@ -321,7 +434,7 @@ class FeedAggregator:
         """Mark item as seen"""
         self.state["seen_items"][item_id] = datetime.now().isoformat()
 
-    def _matches_filters(self, item: dict[str, Any]) -> bool:
+    def _matches_filters(self, item: dict[str, Any], *, check_severity: bool = True) -> bool:
         """Check if item matches configured filters"""
         filters = self.config.get("filters", {})
 
@@ -335,7 +448,8 @@ class FeedAggregator:
         # Severity filter (for CVEs)
         severity_filter = filters.get("severity", [])
         if (
-            severity_filter
+            check_severity
+            and severity_filter
             and "severity" in item
             and item["severity"].lower() not in [s.lower() for s in severity_filter]
         ):
@@ -384,11 +498,13 @@ class FeedAggregator:
         source: str,
         item_type: str,
         *,
-        enrich: Callable[[dict[str, Any], Any], None] | None = None,
+        enrich: Callable[[dict[str, Any], Any, str], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Build items for unseen entries, skipping malformed ones.
 
-        ``enrich`` may do network lookups, so it runs for unseen entries only.
+        ``enrich`` may do network lookups, so it runs only for unseen entries that
+        pass the filters not needing its result. An item it returns False for is
+        left unseen, to be retried by the next run.
         """
         items = []
         for entry in feed.entries:
@@ -407,8 +523,11 @@ class FeedAggregator:
                 item_id = self._generate_item_id(item)
                 if not self._is_new_item(item_id):
                     continue
-                if enrich is not None:
-                    enrich(item, entry)
+                if enrich is not None and not (
+                    self._matches_filters(item, check_severity=False)
+                    and enrich(item, entry, item_id)
+                ):
+                    continue
                 if self._matches_filters(item):
                     items.append(item)
                     self._mark_seen(item_id)
@@ -566,23 +685,60 @@ class FeedAggregator:
             feed = self._parse_feed(url)
             lookup_deadline = time.monotonic() + self.MSRC_LOOKUP_BUDGET_SECONDS
 
-            def add_severity(item: dict[str, Any], entry: Any) -> None:
+            # Least recently looked up first. Without this, items that keep timing
+            # out or being rejected by severity would use up every run's budget.
+            saved = self.state.get("msrc_attempts")
+            attempts = {
+                item_id: attempted
+                for item_id, attempted in (saved.items() if isinstance(saved, dict) else ())
+                if _finite_number(attempted) is not None
+            }
+
+            def entry_id(entry: Any) -> str:
+                return self._generate_item_id(
+                    {field: entry.get(field, "") for field in ("title", "link", "published")}
+                )
+
+            feed.entries.sort(key=lambda entry: attempts.get(entry_id(entry), 0))
+            deferred = 0
+
+            def add_severity(item: dict[str, Any], entry: Any, item_id: str) -> bool:
+                nonlocal deferred
                 # Extract CVE number from GUID or title
                 cve_number = entry.get("id", "")
                 if not cve_number and "CVE-" in item["title"]:
                     cve_number = next(
                         (part for part in item["title"].split() if part.startswith("CVE-")), ""
                     )
+                if not cve_number.startswith("CVE-"):
+                    return True
                 remaining = lookup_deadline - time.monotonic()
-                if cve_number.startswith("CVE-") and remaining > 0:
+                severity_data = None
+                if remaining > 0:
+                    attempts[item_id] = time.time()
                     severity_data = self._fetch_microsoft_cve_details(
-                        cve_number, timeout=min(self.FETCH_TIMEOUT_SECONDS, remaining)
+                        cve_number, timeout=min(self.MSRC_LOOKUP_TIMEOUT_SECONDS, remaining)
                     )
-                    if severity_data:
-                        item.update(severity_data)
+                if severity_data is None:
+                    deferred += 1
+                    return False
+                item.update(severity_data)
+                return True
 
             items.extend(self._new_entry_items(feed, "Microsoft", "advisory", enrich=add_severity))
 
+            pending = {
+                item_id for item_id in map(entry_id, feed.entries) if self._is_new_item(item_id)
+            }
+            self.state["msrc_attempts"] = {
+                item_id: attempted for item_id, attempted in attempts.items() if item_id in pending
+            }
+            if deferred:
+                self.logger.warning(
+                    "Left %s Microsoft advisories for the next run: severity lookup failed or "
+                    "did not fit the time budget",
+                    deferred,
+                )
             self.logger.info(f"Found {len(items)} new Microsoft advisories")
 
         except Exception as exc:
@@ -593,7 +749,11 @@ class FeedAggregator:
     def _fetch_microsoft_cve_details(
         self, cve_number: str, *, timeout: float | None = None
     ) -> dict[str, Any] | None:
-        """Fetch detailed CVE information from Microsoft MSRC API"""
+        """Fetch detailed CVE information from Microsoft MSRC API.
+
+        Empty when MSRC does not know the CVE; None when the lookup failed and
+        should be retried.
+        """
         try:
             url = f"https://api.msrc.microsoft.com/sug/v2.0/en-US/vulnerability/{cve_number}"
             data = json.loads(self._fetch_bytes(url, timeout=timeout))
@@ -603,15 +763,17 @@ class FeedAggregator:
                 base_score = data.get("baseScore")
                 temporal_score = data.get("temporalScore")
 
-                result = {"severity": severity.upper() if severity else "UNKNOWN", "impact": impact}
+                if not isinstance(severity, str) or not severity:
+                    severity = "UNKNOWN"
+                result = {"severity": severity.upper(), "impact": impact}
 
                 # Add CVSS scores if available
                 if base_score:
-                    with suppress(ValueError, TypeError):
+                    with suppress(ValueError, TypeError, OverflowError):
                         result["cvss_score"] = float(base_score)
 
                 if temporal_score:
-                    with suppress(ValueError, TypeError):
+                    with suppress(ValueError, TypeError, OverflowError):
                         result["cvss_temporal_score"] = float(temporal_score)
 
                 # Map Microsoft severity to standard severity levels
@@ -628,6 +790,8 @@ class FeedAggregator:
                 return result
 
         except Exception as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {404, 410}:
+                return {}
             self.logger.debug("Error fetching Microsoft CVE details: %s", type(exc).__name__)
             return None
         return None

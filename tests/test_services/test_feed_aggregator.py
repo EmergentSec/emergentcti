@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 
+from cti.services.threat_intel import feed_aggregator
 from cti.services.threat_intel.feed_aggregator import FeedAggregator
 
 if TYPE_CHECKING:
@@ -224,6 +225,167 @@ def test_path_valued_feed_body_is_never_opened(
     httpx_mock.add_response(url=url, content=str(local).encode(), headers=headers)
 
     assert feed.aggregate()["items"] == []
+
+
+TEXTS = {
+    "utf-8": "Привет 日本",
+    "koi8-r": "Привет",
+    "windows-1251": "Привет",
+    "iso-8859-5": "Привет",
+    "iso-8859-1": "Café",
+    "windows-1252": "Café œ",
+    "iso-8859-15": "10 €",
+    "shift_jis": "日本語",
+    "euc-jp": "日本語",
+    "iso-2022-jp": "日本語",
+    "gb2312": "中文",
+    "gbk": "中文",
+    "gb18030": "中文",
+    "big5": "中文",
+    "euc-kr": "한국어",
+    "cp037": "Plain",
+}
+
+
+@pytest.mark.parametrize("charset", TEXTS)
+@pytest.mark.parametrize("declared", ["header", "header-quoted", "xml", "xml-text"])
+def test_legitimate_charsets_are_decoded(
+    tmp_path: Path, httpx_mock: HTTPXMock, charset: str, declared: str
+) -> None:
+    url = "https://example.test/feed"
+    feed = aggregator(tmp_path, rss_feeds=[{"url": url}])
+    body = rss(TEXTS[charset])
+    content_type = "application/rss+xml"
+    if declared == "header":
+        content_type += f"; charset={charset.upper()}"
+    elif declared == "header-quoted":
+        content_type = f'text/xml;charset="{charset}"'
+    else:
+        body = f'<?xml version="1.0" encoding="{charset}"?>{body}'
+        if declared == "xml-text":
+            content_type = "text/xml"
+    if declared == "xml-text" and charset in ("iso-2022-jp", "cp037"):
+        pytest.skip("text/xml defaults to us-ascii, in which these bytes are valid or misread")
+    httpx_mock.add_response(
+        url=url, content=body.encode(charset), headers={"Content-Type": content_type}
+    )
+    assert [item["title"] for item in feed.fetch_rss_feeds()] == [TEXTS[charset]]
+
+
+@pytest.mark.parametrize("codec", ["utf-8-sig", "utf-16", "utf-16-be-bom", "utf-32", "utf-16-le"])
+@pytest.mark.parametrize("declaration", ["", '<?xml version="1.0" encoding="utf-16"?>', "punycode"])
+def test_byte_order_marks_are_honoured(
+    tmp_path: Path, httpx_mock: HTTPXMock, codec: str, declaration: str
+) -> None:
+    if declaration == "punycode":
+        declaration = '<?xml version="1.0" encoding="punycode"?>'
+    if codec == "utf-16-le" and not declaration:
+        declaration = '<?xml version="1.0"?>'  # No BOM: recognized by "<?xml" alone.
+    text = declaration + rss("Привет 日本")
+    data = (
+        b"\xfe\xff" + text.encode("utf-16-be") if codec == "utf-16-be-bom" else text.encode(codec)
+    )
+    url = "https://example.test/feed"
+    feed = aggregator(tmp_path, rss_feeds=[{"url": url}])
+    httpx_mock.add_response(url=url, content=data, headers={"Content-Type": "application/rss+xml"})
+    assert [item["title"] for item in feed.fetch_rss_feeds()] == ["Привет 日本"]
+
+
+HOSTILE = [
+    "punycode",
+    "PUNYCODE",
+    "idna",
+    "utf-7",
+    "unicode_escape",
+    "raw_unicode_escape",
+    "undefined",
+    "palmos",
+    "rot13",
+    "zlib",
+    "no-such-charset",
+    "../x",
+    "x" * 5000,
+]
+
+
+@pytest.mark.parametrize("charset", HOSTILE)
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"], ids=["plain", "bom"])
+@pytest.mark.parametrize(
+    ("content_type", "declare"),
+    [
+        ("text/xml; charset={}", False),
+        ("application/xml; charset={}", False),
+        ("text/html; charset='{}'", False),
+        ("application/xml", True),
+        ("text/xml", True),
+        ("text/plain", True),
+        ("application/octet-stream", True),
+        (None, True),
+        ("application/rss+xml; charset={}", True),
+    ],
+)
+def test_other_charsets_fall_back_without_being_decoded(
+    monkeypatch: pytest.MonkeyPatch,
+    charset: str,
+    bom: bytes,
+    content_type: str | None,
+    declare: bool,
+) -> None:
+    import codecs
+
+    looked_up: list[str] = []
+    lookup = codecs.lookup
+
+    def spy(name: str) -> Any:
+        looked_up.append(name)
+        return lookup(name)
+
+    monkeypatch.setattr(codecs, "lookup", spy)
+    declaration = f'<?xml version="1.0" encoding="{charset}"?>' if declare else ""
+    data = bom + (declaration + rss("café")).encode()
+    content_type = content_type.format(charset) if content_type else None
+
+    decoded = feed_aggregator._decode_feed(data, content_type)
+
+    assert decoded == feed_aggregator._XML_DECLARATION + rss("café").encode()
+    assert charset not in looked_up
+
+
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"], ids=["plain", "bom"])
+@pytest.mark.parametrize(
+    ("content_type", "declaration"),
+    [
+        ("text/xml; charset=punycode", b""),
+        ("application/xml", b'<?xml version="1.0" encoding="punycode"?>'),
+        (None, b'<?xml version="1.0" encoding="punycode"?>'),
+        ("text/plain", b'<?xml version="1.0" encoding="punycode"?>'),
+    ],
+)
+def test_punycode_feed_is_parsed_promptly(
+    tmp_path: Path,
+    httpx_mock: HTTPXMock,
+    content_type: str | None,
+    declaration: bytes,
+    bom: bytes,
+) -> None:
+    # feedparser's own decoding of this takes about ten seconds.
+    half = b"a" * 200_000
+    headers = {"Content-Type": content_type} if content_type else {}
+    httpx_mock.add_response(content=bom + declaration + half + b"-" + half, headers=headers)
+    started = time.monotonic()
+    aggregator(tmp_path)._parse_feed("https://example.test/feed")
+    assert time.monotonic() - started < PROMPT_SECONDS
+
+
+@pytest.mark.parametrize("prefix", [b"", b"\n", b'<?xml version="1.0"?>', b"\xef\xbb\xbf"])
+def test_declaration_flood_is_parsed_promptly(
+    tmp_path: Path, httpx_mock: HTTPXMock, prefix: bytes
+) -> None:
+    # Cubic in the regex feedparser reads the declared encoding with.
+    httpx_mock.add_response(content=prefix + b"<?" + b'encoding="' * 4000)
+    started = time.monotonic()
+    aggregator(tmp_path)._parse_feed("https://example.test/feed")
+    assert time.monotonic() - started < PROMPT_SECONDS
 
 
 def test_http_charset_is_passed_to_feedparser(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
@@ -563,6 +725,11 @@ def test_feed_failure_log_redacts_the_nvd_key(
         ("nvd-secret-test-98765", "nvd%2Dsecret%2dtest-98765"),
         ("nvd/secret+test=98765", "nvd%2Fsecret%2btest=98765"),
         ("nvd secret test 98765", "nvd+secret%20test+98765"),
+        ("nvd-secret-test-98765", "NVD-Secret-TEST-98765"),
+        ("NVD-SECRET-TEST-98765", "nvd%2dsecret%2Dtest-98765"),
+        ("nvd-secret-test-98765", "nvd%252Dsecret%252dtest-98765"),
+        ("nvd-secret-test-98765", "%25256evd-secret-test-98765"),
+        ("nvd secret test 98765", "nvd%2Bsecret%2520test%252B98765"),
     ],
 )
 def test_httpx_request_logs_redact_nvd_key_in_urls(
@@ -600,6 +767,21 @@ def test_httpcore_debug_logs_redact_the_nvd_key(
     assert "[REDACTED]" in caplog.text
 
 
+def test_human_readable_report_redacts_direct_caller_input(tmp_path: Path) -> None:
+    key = "nvd-secret-test-98765"
+    feed = aggregator(tmp_path, nvd={"api_key": key})
+    item = {"title": key, "source": "s", "type": "t", "link": key, "description": key}
+    report = {
+        "timestamp": "now",
+        "total_items": 1,
+        "summary": {"by_source": {key: 1}, "by_type": {}, "by_severity": {}},
+        "items": [item],
+    }
+    text = feed.generate_human_readable(report)
+    assert key not in text
+    assert text.count("[REDACTED]") == 4
+
+
 def test_save_json_report_redacts_direct_caller_input(tmp_path: Path) -> None:
     key = "nvd-secret-test-98765"
     feed = aggregator(tmp_path, nvd={"api_key": key})
@@ -634,42 +816,184 @@ def test_malformed_nvd_entry_does_not_hide_later_cve(
         cve(1006, descriptions=["x", {"lang": "en", "value": 3}]),
         cve(1007, **score("cvssMetricV31", baseSeverity="HIGH", baseScore=8.1)),
         cve(1008, **score("cvssMetricV2", baseScore=5.0)),
+        cve(1009, **score("cvssMetricV31", baseSeverity="LOW", baseScore=10**400)),
     ]
     httpx_mock.add_response(url=NVD_URL, json={"vulnerabilities": entries})
 
     items = {item["cve_id"]: item for item in feed.aggregate(save_state=False)["items"]}
-    assert sorted(items) == [f"CVE-2026-{n}" for n in range(1001, 1009)]
-    severities = [items[f"CVE-2026-{n}"]["severity"] for n in range(1001, 1009)]
-    assert severities == ["UNKNOWN"] * 6 + ["HIGH", "MEDIUM"]
+    assert sorted(items) == [f"CVE-2026-{n}" for n in range(1001, 1010)]
+    severities = [items[f"CVE-2026-{n}"]["severity"] for n in range(1001, 1010)]
+    assert severities == ["UNKNOWN"] * 6 + ["HIGH", "MEDIUM", "LOW"]
     assert items["CVE-2026-1007"]["cvss_score"] == 8.1
     assert items["CVE-2026-1002"]["cvss_score"] is None
 
 
-def test_msrc_lookups_share_a_budget_and_skip_seen_items(
-    tmp_path: Path, httpx_mock: HTTPXMock
+class Msrc:
+    """A mocked MSRC: an RSS feed plus one lookup answer per CVE, over several runs."""
+
+    def __init__(self, tmp_path: Path, httpx_mock: HTTPXMock, count: int, **config: Any) -> None:
+        self.tmp_path = tmp_path
+        self.config = {"vendors": [{"name": "Microsoft"}], **config}
+        self.numbers = [f"CVE-2026-{1001 + n}" for n in range(count)]
+        self.hung: set[str] = set()
+        self.answers: dict[str, httpx.Response | Exception] = {}
+        self.severity = "Low"
+        self.lookups: list[str] = []
+        body = "".join(f"<item><guid>{n}</guid><title>{n}</title></item>" for n in self.numbers)
+        httpx_mock.add_response(
+            url=MSRC_RSS, text=f"<rss><channel>{body}</channel></rss>", is_reusable=True
+        )
+        httpx_mock.add_callback(
+            self._answer, url=re.compile(re.escape(MSRC_CVE)), is_reusable=True, is_optional=True
+        )
+
+    async def _answer(self, request: httpx.Request) -> httpx.Response:
+        number = request.url.path.rpartition("/")[2]
+        self.lookups.append(number)
+        if number in self.hung:
+            await asyncio.sleep(STALL_SECONDS)
+        answer = self.answers.get(number)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer or httpx.Response(200, json={"severity": self.severity})
+
+    def run(self, *, budget: float = 30.0, timeout: float = 0.1, commit: bool = True) -> list[str]:
+        """One run in a new instance, as the route does it."""
+        feed = aggregator(self.tmp_path, **self.config)
+        feed.MSRC_LOOKUP_BUDGET_SECONDS = budget
+        feed.MSRC_LOOKUP_TIMEOUT_SECONDS = timeout
+        feed.FETCH_ABANDON_GRACE_SECONDS = STALL_SECONDS
+        self.lookups.clear()
+        report = feed.aggregate(save_state=False)
+        if commit:
+            feed.commit_state()
+        return sorted(item["title"] for item in report["items"])
+
+
+def test_hung_msrc_lookup_costs_only_its_own_item(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 10, filters={"severity": ["CRITICAL", "HIGH"]})
+    msrc.severity = "Critical"
+    msrc.hung = {msrc.numbers[0]}
+    started = time.monotonic()
+    assert msrc.run() == msrc.numbers[1:]
+    assert time.monotonic() - started < PROMPT_SECONDS
+
+    # The timed out item was not marked seen; only it is looked up again.
+    msrc.hung.clear()
+    assert msrc.run() == msrc.numbers[:1]
+    assert msrc.lookups == msrc.numbers[:1]
+    assert msrc.run() == []
+    assert msrc.lookups == []
+
+
+@pytest.mark.parametrize("severities", [[], ["CRITICAL", "HIGH"]])
+def test_exhausted_msrc_budget_returns_and_marks_nothing_unchecked(
+    tmp_path: Path, httpx_mock: HTTPXMock, severities: list[str]
 ) -> None:
-    feed = aggregator(tmp_path, vendors=[{"name": "Microsoft", "enabled": True}])
-    feed.MSRC_LOOKUP_BUDGET_SECONDS = 0.2
-    feed.FETCH_ABANDON_GRACE_SECONDS = STALL_SECONDS
-    numbers = [f"CVE-2026-{n}" for n in range(1001, 1011)]
-    body = "".join(f"<item><guid>{n}</guid><title>{n}</title></item>" for n in numbers)
-    httpx_mock.add_response(
-        url=MSRC_RSS, text=f"<rss><channel>{body}</channel></rss>", is_reusable=True
+    msrc = Msrc(tmp_path, httpx_mock, 10, filters={"severity": severities})
+    msrc.hung = set(msrc.numbers)
+    started = time.monotonic()
+    assert msrc.run(budget=0.25) == []
+    assert time.monotonic() - started < PROMPT_SECONDS
+    assert 2 <= len(msrc.lookups) <= 3
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["seen_items"] == {}
+
+    msrc.hung.clear()
+    assert msrc.run() == ([] if severities else msrc.numbers)
+
+
+def test_one_msrc_lookup_is_capped_well_below_the_budget() -> None:
+    assert (
+        FeedAggregator.MSRC_LOOKUP_TIMEOUT_SECONDS * 4 < FeedAggregator.MSRC_LOOKUP_BUDGET_SECONDS
     )
 
-    async def slow_details(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(STALL_SECONDS)
-        return httpx.Response(200, json={"severity": "critical"})
 
-    httpx_mock.add_callback(slow_details, url=f"{MSRC_CVE}{numbers[0]}")
-    started = time.monotonic()
-    assert [item["title"] for item in feed.fetch_vendor_advisories()] == numbers
-    assert time.monotonic() - started < PROMPT_SECONDS
-    assert len(httpx_mock.get_requests()) == 2
+def test_the_same_msrc_items_do_not_starve_the_budget(
+    tmp_path: Path, httpx_mock: HTTPXMock
+) -> None:
+    """Neither hung lookups nor items the filter keeps rejecting come first every run."""
+    msrc = Msrc(tmp_path, httpx_mock, 8, filters={"severity": ["CRITICAL"]})
+    msrc.hung = set(msrc.numbers[:4])
+    for number in msrc.numbers[6:]:
+        msrc.answers[number] = httpx.Response(200, json={"severity": "Critical"})
 
-    # Seen now: no lookups, although the budget of this run is untouched.
-    assert feed.fetch_vendor_advisories() == []
-    assert len(httpx_mock.get_requests()) == 3
+    # A budget for about two hung lookups: the wanted items are last in the feed.
+    found: list[str] = []
+    for _ in range(4):
+        found += msrc.run(budget=0.15)
+    assert sorted(found) == msrc.numbers[6:]
+
+
+def test_msrc_attempts_are_kept_only_for_pending_items(
+    tmp_path: Path, httpx_mock: HTTPXMock
+) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 2)
+    msrc.hung = {msrc.numbers[1]}
+    path = tmp_path / "state.json"
+    path.write_text('{"seen_items": {}, "msrc_attempts": {"gone": 1, "bad": "x"}}')
+    assert msrc.run() == msrc.numbers[:1]
+    assert len(json.loads(path.read_text())["msrc_attempts"]) == 1
+    msrc.hung.clear()
+    assert msrc.run() == msrc.numbers[1:]
+    assert json.loads(path.read_text())["msrc_attempts"] == {}
+
+
+@pytest.mark.parametrize("attempts", [None, [], "x", {"a": None}])
+def test_unusable_msrc_attempts_are_ignored(
+    tmp_path: Path, httpx_mock: HTTPXMock, attempts: object
+) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 2)
+    (tmp_path / "state.json").write_text(json.dumps({"seen_items": {}, "msrc_attempts": attempts}))
+    assert msrc.run() == msrc.numbers
+
+
+@pytest.mark.parametrize("name", ["keywords", "products"])
+def test_msrc_lookup_is_not_spent_on_items_other_filters_reject(
+    tmp_path: Path, httpx_mock: HTTPXMock, name: str
+) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 3, filters={name: ["CVE-2026-1002"]})
+    assert msrc.run() == ["CVE-2026-1002"]
+    assert msrc.lookups == ["CVE-2026-1002"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.ConnectError("down"),
+        httpx.Response(503),
+        httpx.Response(429),
+        httpx.Response(200, text="<html>maintenance</html>"),
+        httpx.Response(200, json=[]),
+    ],
+    ids=["network", "503", "429", "not-json", "wrong-shape"],
+)
+def test_failed_msrc_lookup_is_retried(
+    tmp_path: Path, httpx_mock: HTTPXMock, answer: httpx.Response | Exception
+) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 1)
+    msrc.answers[msrc.numbers[0]] = answer
+    assert msrc.run() == []
+    msrc.answers.clear()
+    assert msrc.run() == msrc.numbers
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(404),
+        httpx.Response(200, json={"severity": ["x"], "baseScore": 10**400}),
+    ],
+    ids=["unknown-cve", "malformed-fields"],
+)
+def test_definitive_msrc_answer_without_severity_is_not_retried(
+    tmp_path: Path, httpx_mock: HTTPXMock, answer: httpx.Response
+) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 1)
+    msrc.answers[msrc.numbers[0]] = answer
+    assert msrc.run() == msrc.numbers
+    assert msrc.run() == []
+    assert msrc.lookups == []
 
 
 def test_msrc_lookup_sets_the_severity(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
