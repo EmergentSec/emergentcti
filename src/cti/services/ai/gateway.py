@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from time import perf_counter
@@ -66,6 +66,7 @@ from cti.services.ai.base import (
     AiAdapterError,
     make_ai_error,
 )
+from cti.services.ai.outbound import approval_is_sealed, seal_outcome
 from cti.services.ai.outbound_types import ApprovedOutbound
 from cti.services.ai.registry import get_adapter
 
@@ -170,6 +171,8 @@ class InferenceOutcome:
     cost_source: CostSource = CostSource.UNKNOWN
     text: str | None = None
     truncated: bool = False
+    #: Binds this answer to the approval it answers (``outbound.seal_outcome``).
+    seal: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,12 +389,15 @@ def require_approval(
     approved: ApprovedOutbound | None,
 ) -> None:
     """``inference_test`` sends only the fixed prompt; content-bearing actions
-    need an :class:`ApprovedOutbound` for exactly this provider, model and
-    content (including skill-built research / report prompts)."""
+    need an :class:`ApprovedOutbound`, unaltered since ``outbound`` sealed it, for
+    exactly this provider, model and content (including skill-built research /
+    report prompts)."""
     if action == AiAction.INFERENCE_TEST:
         if prompt != INFERENCE_PROMPT:
             raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
         return
+    if type(prompt) is not str or not approval_is_sealed(approved):
+        raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
     if (
         not isinstance(approved, ApprovedOutbound)
         or approved.provider != provider
@@ -724,4 +730,9 @@ async def run_inference(
         cost_source=CostSource.ESTIMATED if cost is not None else CostSource.UNKNOWN,
         text=usage.text,
         truncated=usage.truncated,
+        seal=(
+            seal_outcome(approved, record_id=record_id, text=usage.text, truncated=usage.truncated)
+            if approved is not None and action != AiAction.INFERENCE_TEST
+            else None
+        ),
     )

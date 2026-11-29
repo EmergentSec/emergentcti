@@ -7,7 +7,6 @@ adapter; nothing leaves the process.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -32,12 +31,14 @@ from cti.services.ai.base import (
     AiAdapterError,
     make_ai_error,
 )
-from cti.services.ai.outbound_types import ApprovedOutbound, OutboundRef
 from cti.services.audit import Actor
+from tests.approval_helpers import mint_test_approval
 
 if TYPE_CHECKING:
     from pytest_httpx import HTTPXMock
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from cti.services.ai.outbound_types import ApprovedOutbound
 
 FAKE_KEY = "sk-test-gateway-not-a-real-key-7777"
 SENTINEL = "RESPONSE-SENTINEL-feedface"
@@ -694,13 +695,7 @@ async def test_dispatch_is_bounded_by_wall_clock(
     approved = (
         None
         if action is AiAction.INFERENCE_TEST
-        else ApprovedOutbound(
-            AiProvider.OPENAI,
-            "gpt-test",
-            hashlib.sha256(INFERENCE_PROMPT.encode()).hexdigest(),
-            INFERENCE_PROMPT,
-            (),
-        )
+        else mint_test_approval(content=INFERENCE_PROMPT, item_refs=())
     )
     started = perf_counter()
     outcome = await run(action=action, approved=approved)
@@ -802,25 +797,13 @@ async def test_not_configured_is_rejected_without_record(
 REPORT_GENERATION = cast("AiAction", "report_generation")  # stand-in: not exposed yet
 
 
-def approval(**overrides: Any) -> ApprovedOutbound:
-    values: dict[str, Any] = {
-        "provider": AiProvider.OPENAI,
-        "model": "gpt-test",
-        "digest": "d" * 64,
-        "content": "approved content",
-        "item_refs": (OutboundRef(type="report", id="r1"),),
-    }
-    values.update(overrides)
-    return ApprovedOutbound(**values)
-
-
 @pytest.mark.parametrize(
     "approved",
     [
         None,
-        approval(provider=AiProvider.ANTHROPIC),
-        approval(model="gpt-other"),
-        approval(content="something else"),
+        mint_test_approval(provider=AiProvider.ANTHROPIC),
+        mint_test_approval(model="gpt-other"),
+        mint_test_approval(content="something else"),
     ],
     ids=["missing", "other-provider", "other-model", "other-content"],
 )
@@ -842,7 +825,7 @@ async def test_content_bearing_action_requires_matching_approval(
 
 def test_matching_approval_passes_the_check() -> None:
     gateway.require_approval(
-        REPORT_GENERATION, AiProvider.OPENAI, "gpt-test", "approved content", approval()
+        REPORT_GENERATION, AiProvider.OPENAI, "gpt-test", "approved content", mint_test_approval()
     )
 
 
@@ -851,7 +834,10 @@ async def test_inference_test_refuses_any_prompt_but_the_fixed_one(
 ) -> None:
     await set_price(db_session)
     with pytest.raises(gateway.GatewayRejectionError) as caught:
-        await run(prompt="Summarise report 42", approved=approval(content="Summarise report 42"))
+        await run(
+            prompt="Summarise report 42",
+            approved=mint_test_approval(content="Summarise report 42"),
+        )
     assert caught.value.error.category == AiErrorCategory.SHARING_NOT_APPROVED
     assert httpx_mock.get_requests() == []
 
