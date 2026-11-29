@@ -707,7 +707,14 @@ class AiRequestAudit:
         )
 
     async def finish_unexpected(self) -> None:
-        """For a path that is already raising: never masks that exception."""
+        """For a path that is already raising: never masks that exception.
+
+        If ``initiated`` is still being written, it is not waited for (the write
+        may be stuck): the terminal event follows on its own once it commits.
+        """
+        if self._initiated is not None and not self._initiated.done():
+            _keep(self._finish(self._initiated, "internal_error"))
+            return
         with suppress(asyncio.CancelledError):
             await self.finish("internal_error")
 

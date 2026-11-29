@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from decimal import Decimal
@@ -548,3 +549,76 @@ async def test_feed_items_stay_out_of_the_generic_preview(admin, item) -> None:
         },
     )
     assert response.status_code == 422
+
+
+# ── The gateway's time limits, through the pipeline ────────────────────────
+
+
+async def test_stuck_audit_write_is_503_and_ends_with_a_terminal_event(
+    admin, db_session, configured, item, adapter, monkeypatch
+) -> None:
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.2)
+    go, original = asyncio.Event(), audit.record_independent
+
+    async def stuck(**kwargs: Any) -> Any:
+        if kwargs["outcome"] == audit.AuditOutcome.INITIATED:
+            await go.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(audit, "record_independent", stuck)
+    response = await asyncio.wait_for(admin.post(URL, json=body(item)), 20)
+    assert response.status_code == 503
+    assert set(response.json()) == {"detail"}
+    assert adapter.calls == []
+    assert await rows(db_session, AiUsageRecord) == []
+    assert await rows(db_session, Report) == []
+    go.set()
+    while audit._pending_writes:
+        await asyncio.sleep(0.01)
+    assert adapter.calls == []
+    assert [(e.outcome, e.summary.get("error_code")) for e in await ai_events(db_session)] == [
+        ("initiated", None),
+        ("failed", "internal_error"),
+    ]
+
+
+async def test_cancellation_during_reconciliation_saves_no_report(
+    admin, db_session, configured, item, adapter, monkeypatch
+) -> None:
+    """The writer answered: usage says so, the caller is cancelled, nothing is saved."""
+    entered, go, original = asyncio.Event(), asyncio.Event(), gateway.reconcile
+    settled: list[bool] = []
+
+    async def paused(*args: Any, **kwargs: Any) -> bool:
+        if adapter.models == ["gpt-research", "gpt-writer"]:
+            entered.set()
+            await go.wait()
+        settled.append(await original(*args, **kwargs))
+        return settled[-1]
+
+    monkeypatch.setattr(gateway, "reconcile", paused)
+    user = (await rows(db_session, User))[0]
+    task = asyncio.create_task(
+        pipeline.generate_report(
+            db_session, user, actor=audit.actor_from_auth(user), item_id=item.id
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 20)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    go.set()
+    await asyncio.gather(*gateway._pending)
+    while audit._pending_writes:
+        await asyncio.sleep(0.01)
+    assert settled == [True, True]
+    assert {(r.action, r.status, r.billable) for r in await rows(db_session, AiUsageRecord)} == {
+        ("threat_research", "succeeded", "yes"),
+        ("report_write", "succeeded", "yes"),
+    }
+    writer = [e for e in await ai_events(db_session) if e.summary["operation"] == "report_write"]
+    assert [(e.outcome, e.summary.get("error_code")) for e in writer] == [
+        ("initiated", None),
+        ("failed", "internal_error"),
+    ]
+    assert await rows(db_session, Report) == []

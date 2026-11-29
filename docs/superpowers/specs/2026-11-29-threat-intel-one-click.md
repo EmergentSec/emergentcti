@@ -183,7 +183,7 @@ severity|null, cvss_score|null, published|null, tlp|null, fetched_at}`.
 | 429 | `concurrency_limit` or `local_rate_limited` |
 | 500 | `{detail}`: unforeseen failure |
 | 502 | provider category, or `{detail}` for truncated, empty or unusable output |
-| 503 | `{detail: "Audit log unavailable"}` |
+| 503 | `{detail: "Audit log unavailable"}`, or another `{detail}` when the request could not be started in time (nothing was sent) |
 
 A 502 for truncation names `max_output_tokens`. No error saves a Report. A failure
 at the writer stage happens after the research call was sent and accounted.

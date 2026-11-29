@@ -29,8 +29,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from cti.core.security import encrypt_config
 from cti.models.ai import AiProvider, AiProviderConfig
 from cti.models.ai_usage import AiAction, AiModelPricing, AiUsagePolicy, AiUsageRecord
-from cti.models.audit import ActorType
+from cti.models.audit import ActorType, AuditEvent
 from cti.schemas.ai import AiErrorCategory
+from cti.services import audit
 from cti.services.ai import gateway
 from cti.services.ai.base import INFERENCE_PROMPT, AdapterUsage
 from cti.services.audit import Actor
@@ -184,6 +185,51 @@ async def test_simultaneous_admissions_never_exceed_budget(pg_factory: Any) -> N
         spent = await gateway.committed_spend(db, start, end)
     # Settled with known (tiny) costs, committed spend is far below the budget.
     assert spent <= Decimal("4.5")
+
+
+async def test_locked_audit_table_bounds_the_request_and_frees_its_slot(
+    pg_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real lock: the write outlives the request, then commits and is terminated."""
+    monkeypatch.setattr(audit, "_session_factory", pg_factory)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.5)
+    await _set_policy(pg_factory, max_concurrent_requests=1)
+    request = audit.AiRequestAudit(ACTOR, "inference_test", AiProvider.OPENAI, "gpt-test")
+    adapter = HeldAdapter()
+    adapter.release.set()
+
+    async def attempt(before_dispatch: Any = None) -> Any:
+        return await gateway.run_inference(
+            pg_factory,
+            actor=ACTOR,
+            action=AiAction.INFERENCE_TEST,
+            provider=AiProvider.OPENAI,
+            model="gpt-test",
+            prompt=INFERENCE_PROMPT,
+            approved=None,
+            retry_of=None,
+            adapter=adapter,  # type: ignore[arg-type]
+            before_dispatch=before_dispatch,
+        )
+
+    async with pg_factory() as locker:
+        await locker.execute(text("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE"))
+        with pytest.raises(gateway.PreDispatchTimeoutError):
+            await asyncio.wait_for(attempt(request.begin), 10)
+        await asyncio.wait_for(request.finish_unexpected(), 2)  # as its callers do
+        assert adapter.calls == 0
+        assert (await attempt()).ok  # the only slot is free while the lock is held
+        await locker.rollback()
+    while audit._pending_writes:
+        await asyncio.sleep(0.01)
+    assert adapter.calls == 1
+    async with pg_factory() as db:
+        statuses = (await db.scalars(select(AiUsageRecord.status))).all()
+        outcomes = (
+            await db.scalars(select(AuditEvent.outcome).order_by(AuditEvent.occurred_at))
+        ).all()
+    assert statuses == ["succeeded"]
+    assert outcomes == ["initiated", "failed"]
 
 
 # ── migration 011 down and up again, and the usage report, on PostgreSQL ──

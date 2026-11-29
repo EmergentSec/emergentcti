@@ -193,7 +193,7 @@ async def check_provider(
     except ai_settings_service.AiSettingsServiceError as exc:
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
-    except Exception:
+    except BaseException:  # Cancellation too: ``initiated`` needs its terminal event.
         await request.finish_unexpected()
         raise
     await request.finish(_error_code(result.error))
@@ -220,7 +220,7 @@ async def list_models(
     except ai_settings_service.AiSettingsServiceError as exc:
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
-    except Exception:
+    except BaseException:  # Cancellation too: ``initiated`` needs its terminal event.
         await request.finish_unexpected()
         raise
     await request.finish(_error_code(result.error))
@@ -252,7 +252,7 @@ async def inference_test(
     except ai_settings_service.AiSettingsServiceError as exc:
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
-    except Exception:
+    except BaseException:  # Cancellation too: ``initiated`` needs its terminal event.
         await request.finish_unexpected()
         raise
     await request.finish(_error_code(result.error))

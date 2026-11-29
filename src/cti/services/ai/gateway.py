@@ -12,16 +12,21 @@ Every billable provider call goes through :func:`run_inference`, which:
    unpriced model and policy, concurrency, requests in the last 60 seconds, then
    the monthly budget. A rejection raises :class:`GatewayRejectionError` and writes
    no usage record. Admission inserts a ``reserved`` record and commits.
+   The time until dispatch is bounded from the reservation's timestamp, and the
+   reservation is checked again last thing, so a reservation that no longer
+   counts toward concurrency is never dispatched.
 2. **Dispatches** outside any database transaction, to exactly the requested
    provider and model, once, within a wall-clock limit. Nothing here retries or
    falls back.
 3. **Reconciles** in a new transaction, exactly once per record: the
-   ``UPDATE`` only matches while ``status = 'reserved'``. Cancellation is
-   reconciled as ``cancelled``/``unknown`` in a shielded task before the
-   ``CancelledError`` propagates.
+   ``UPDATE`` only matches while ``status = 'reserved'``. Cancellation during the
+   provider call is reconciled as ``cancelled``/``unknown`` in a shielded task
+   before the ``CancelledError`` propagates. Cancellation while reconciling a
+   known outcome does not change it: a received answer stays
+   ``succeeded``/``yes``, because it was billed.
 
 If anything fails after admission but before the request is sent (the
-``before_dispatch`` audit hook, decrypting the key), the reservation is deleted
+``before_dispatch`` audit hook, decrypting the key, the time limit), the reservation is deleted
 through the same ``status = 'reserved'`` guard: a request that never left is
 never recorded.
 
@@ -34,12 +39,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
+from fastapi import HTTPException
 from sqlalchemy import Date, Integer, Numeric, case, cast, delete, func, or_, select, update
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
@@ -92,8 +99,18 @@ logger = logging.getLogger(__name__)
 #: adapter's own timeout fire first, which knows whether anything was sent. It
 #: must stay below the 60 seconds in :data:`STALE_RESERVATION_AFTER`.
 DISPATCH_GRACE_SECONDS = 5.0
+#: From a reservation's timestamp until its request is sent: the audit hook,
+#: decrypting the key and the last check.
+PRE_DISPATCH_SECONDS = 20.0
+#: Kept free after the longest dispatch to settle its record.
+SETTLEMENT_MARGIN_SECONDS = 30.0
+#: How long a caller whose request was not sent waits for the release. A stuck
+#: database keeps the (never dispatched) reservation; it goes stale.
+RELEASE_WAIT_SECONDS = 5.0
 #: A ``reserved`` record older than this is presumed orphaned (process crash):
 #: it stops counting toward concurrency but its reservation still counts as spend.
+#: Must exceed pre-dispatch + longest dispatch + grace + settlement margin
+#: (20 + 180 + 5 + 30 < 240), or a live request would stop counting.
 STALE_RESERVATION_AFTER = timedelta(
     seconds=max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60
 )
@@ -145,6 +162,20 @@ class GatewayRejectionError(Exception):
         self.error = make_ai_error(category)
 
 
+class PreDispatchTimeoutError(HTTPException):
+    """Admitted, but not ready to send in time (or the reservation was lost).
+
+    Nothing was sent and the reservation is released. An ``HTTPException`` like
+    the audit hook's own failure, so callers handle both the same way: 503.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=503,
+            detail="The AI request could not be started in time, so nothing was sent.",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class Pricing:
     input_usd_per_mtok: Decimal
@@ -178,6 +209,9 @@ class InferenceOutcome:
 @dataclass(frozen=True, slots=True)
 class _Admitted:
     record_id: uuid.UUID
+    started_at: datetime
+    #: Event-loop time at ``started_at``.
+    started_loop_time: float
     credentials_encrypted: bytes
     max_output_tokens: int
     pricing: Pricing | None
@@ -445,7 +479,7 @@ async def _admit(
             if pricing is None and policy.unpriced_model_policy != UnpricedModelPolicy.PERMIT:
                 raise GatewayRejectionError(409, AiErrorCategory.MODEL_BLOCKED_UNPRICED)
 
-            now = _now()
+            now, loop_time = _now(), asyncio.get_running_loop().time()
             active = await _count(
                 db,
                 AiUsageRecord.status == UsageStatus.RESERVED.value,
@@ -482,6 +516,8 @@ async def _admit(
             db.add(record)
             admitted = _Admitted(
                 record_id=record.id,
+                started_at=now,
+                started_loop_time=loop_time,
                 credentials_encrypted=config.credentials_encrypted,
                 max_output_tokens=policy.max_output_tokens,
                 pricing=pricing,
@@ -491,6 +527,17 @@ async def _admit(
             await db.rollback()
             raise
     return admitted
+
+
+async def _still_reserved(db_factory: SessionContextFactory, record_id: uuid.UUID) -> bool:
+    async with db_factory() as db:
+        status = await db.scalar(
+            select(AiUsageRecord.__table__.c.status).where(
+                AiUsageRecord.__table__.c.id == record_id
+            )
+        )
+        await db.commit()
+    return bool(status == UsageStatus.RESERVED.value)
 
 
 async def _release(db_factory: SessionContextFactory, record_id: uuid.UUID) -> None:
@@ -586,6 +633,13 @@ async def _shielded_quietly(coro: Coroutine[Any, Any, Any]) -> None:
         logger.error("AI usage bookkeeping failed: %s", type(exc).__name__)
 
 
+async def _release_soon(db_factory: SessionContextFactory, record_id: uuid.UUID) -> None:
+    """Release, waiting only briefly: the database may be what is stuck."""
+    with suppress(TimeoutError):
+        async with asyncio.timeout(RELEASE_WAIT_SECONDS):
+            await _shielded_quietly(_release(db_factory, record_id))
+
+
 def _decrypt_api_key(credentials_encrypted: bytes) -> str:
     try:
         payload = decrypt_config(credentials_encrypted)
@@ -625,6 +679,9 @@ async def run_inference(
     ``before_dispatch`` is awaited after admission and immediately before the
     provider is contacted (routes write the ``ai.request`` initiated audit
     event there); if it raises, the reservation is released and nothing is sent.
+    The same happens, with :class:`PreDispatchTimeoutError`, when it has not
+    returned within :data:`PRE_DISPATCH_SECONDS` of admission. It is cancelled
+    then, so a hook whose write must not be lost has to finish that on its own.
 
     Raises :class:`GatewayRejectionError` when refused before dispatch.
     """
@@ -642,13 +699,35 @@ async def run_inference(
     record_id = admitted.record_id
 
     # Not yet sent: any failure here releases the reservation.
+    deadline = admitted.started_loop_time + PRE_DISPATCH_SECONDS
+    limit = asyncio.timeout_at(deadline)
     try:
-        if before_dispatch is not None:
-            await before_dispatch()
-        api_key = _decrypt_api_key(admitted.credentials_encrypted)
+        if asyncio.get_running_loop().time() >= deadline:  # Admission itself was slow.
+            raise PreDispatchTimeoutError
+        async with limit:
+            if before_dispatch is not None:
+                await before_dispatch()
+            api_key = _decrypt_api_key(admitted.credentials_encrypted)
+            held = await _still_reserved(db_factory, record_id)
+        # No await from here to the provider call. ``expired`` also covers a hook
+        # that swallowed the cancellation. Staleness is judged by the wall clock.
+        if (
+            not held
+            or limit.expired()
+            or _now() - admitted.started_at > timedelta(seconds=PRE_DISPATCH_SECONDS)
+        ):
+            raise PreDispatchTimeoutError
     except AiAdapterError as exc:
         await _shielded(_release(db_factory, record_id))
         return InferenceOutcome(ok=False, error=exc.error, latency_ms=None, record_id=None)
+    except TimeoutError:
+        await _release_soon(db_factory, record_id)
+        if not limit.expired():  # The hook's own.
+            raise
+        raise PreDispatchTimeoutError from None
+    except PreDispatchTimeoutError:
+        await _release_soon(db_factory, record_id)
+        raise
     except BaseException:
         await _shielded_quietly(_release(db_factory, record_id))
         raise

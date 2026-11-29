@@ -72,7 +72,9 @@ That is conservative and never double counts: each record contributes exactly on
 **Stale reservations**: a `reserved` record older than the longest permitted dispatch timeout
 plus 60 seconds (`max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60`; process crash)
 stops counting toward concurrency but still counts its `reserved_usd` toward spend.
-The usage API shows it as status `reserved` with `stale: true`.
+The usage API shows it as status `reserved` with `stale: true`. The age counts from admission,
+so a live request must be done within it: 20 s before dispatch + the longest dispatch (180 s) +
+5 s grace + 30 s to settle is 235 s, below 240 s (a test pins the sum).
 
 ## T1: the gateway (`cti/services/ai/gateway.py`)
 
@@ -89,6 +91,16 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    token is at least one byte) and `output_upper = max_output_tokens`. reserved_usd =
    input_upper·in_price + output_upper·out_price per million. The adapter **must** send
    `max_output_tokens` as the provider's max-tokens parameter so the bound holds.
+   **Before dispatch**: the `before_dispatch` audit hook, decrypting the key and a last check that
+   the reservation is still `reserved` must finish within 20 seconds of the reservation's timestamp
+   (`PRE_DISPATCH_SECONDS`; the event-loop clock interrupts, and the wall clock, which staleness
+   uses, is checked last). Otherwise nothing is sent, the reservation is released and the caller
+   gets HTTP 503 `{detail}` (`PreDispatchTimeoutError`). So nothing is sent after an unconfirmed
+   audit write or on a stale reservation. An interrupted audit write may still commit later; its
+   terminal event (`failed` / `internal_error`) is then written when it does. The caller waits at
+   most 5 seconds for the release. If the database is what is stuck, the release continues in the
+   background; failing that, the never-dispatched reservation goes stale and counts as spend.
+   Cancellation in this phase also releases and sends nothing.
 3. **Dispatch** outside any DB transaction. Adapters' `inference_test` (and a new generic
    `complete(api_key, model, prompt, max_output_tokens) -> AdapterUsage`) return
    `AdapterUsage(input_tokens: int | None, output_tokens: int | None, truncated: bool = False)`
@@ -103,8 +115,13 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    it settles as failed / `timeout` / billable unknown; caller cancellation stays `cancelled`.
 4. **Reconcile** in a new transaction: set status, billable, tokens, cost_usd (only when both
    token counts are known and the model is priced), latency and completed_at. On
-   `asyncio.CancelledError`, reconcile as `cancelled`/`unknown` in a shielded task, then re-raise.
-   Reconcile exactly once per record (guard on `status = 'reserved'` in the UPDATE).
+   `asyncio.CancelledError` during the provider call, reconcile as `cancelled`/`unknown` in a
+   shielded task, then re-raise. Cancellation while an already known outcome is being reconciled
+   does not change it: an answer that arrived stays `succeeded`/billable `yes` with its tokens and
+   cost, because it was billed and spend must not be understated. The caller still gets
+   `CancelledError`, so the answer is unused (no Report) and its `ai.request` ends `failed` /
+   `internal_error`. Reconcile exactly once per record (guard on `status = 'reserved'` in the
+   UPDATE).
 5. Content-bearing actions (anything other than `inference_test`) **require**
    `approved: ApprovedOutbound`, whose provider and model must equal the request's. Otherwise
    raise `sharing_not_approved` (HTTP 403). `inference_test` sends only the fixed

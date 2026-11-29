@@ -199,3 +199,28 @@ async def test_error_is_not_masked_by_bookkeeping(log: Log, monkeypatch) -> None
     with pytest.raises(RuntimeError, match="boom"):
         await dispatch(monkeypatch, provider)
     assert log.events == [("initiated", None), ("failed", "internal_error")]
+
+
+# ── A write that outlives its deadline ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("written", [True, False])
+async def test_late_initiated_write_gets_its_terminal_event(
+    log: Log, monkeypatch, written: bool
+) -> None:
+    """The gateway gives up on the write; the write may still commit afterwards."""
+
+    async def provider(begin: Any) -> None:
+        async with asyncio.timeout(0.05):
+            await begin()
+        raise AssertionError("sent after an unconfirmed audit write")
+
+    log.hold, log.fail_initiated = {"initiated"}, not written
+    task = asyncio.create_task(dispatch(monkeypatch, provider))
+    with pytest.raises(TimeoutError):  # promptly: the caller does not wait for the write
+        await asyncio.wait_for(asyncio.shield(task), 5)
+    assert task.done()
+    assert log.events == []
+    log.release["initiated"].set()
+    await settle()
+    assert log.events == ([("initiated", None), ("failed", "internal_error")] if written else [])
