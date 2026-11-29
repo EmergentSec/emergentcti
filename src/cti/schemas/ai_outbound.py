@@ -13,11 +13,11 @@ from pydantic import BaseModel, Field, field_validator
 
 from cti.models.ai import AiProvider
 from cti.models.tlp import Tlp
-from cti.services.ai.outbound_types import OutboundItemType
+from cti.services.ai.outbound_types import PreviewItemType
 
 
 class OutboundRefInput(BaseModel):
-    type: OutboundItemType
+    type: PreviewItemType
     id: uuid.UUID
 
 
@@ -37,7 +37,7 @@ class OutboundPreviewRequest(BaseModel):
 
 
 class OutboundPreviewItem(BaseModel):
-    type: OutboundItemType
+    type: PreviewItemType
     id: str
     label: str
     tlp: Tlp | None

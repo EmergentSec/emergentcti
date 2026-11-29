@@ -1,0 +1,475 @@
+"""One-click report generation: what leaves, what is audited, what is saved."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+
+from cti.core.dependencies import get_current_auth
+from cti.core.security import encrypt_config
+from cti.models.ai import AiProvider, AiProviderConfig, AiSettingsRecord
+from cti.models.ai_usage import AiModelPricing, AiUsageRecord
+from cti.models.audit import AuditEvent
+from cti.models.report import Report, ReportOrigin
+from cti.models.threat_intel import ThreatIntelItem
+from cti.models.user import User, UserRole
+from cti.schemas.ai import AiErrorCategory
+from cti.services import audit
+from cti.services.ai import gateway
+from cti.services.ai.base import AdapterUsage, AiAdapterError, make_ai_error
+from tests.policy_helpers import non_admin_client
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from fastapi import FastAPI
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+URL = "/api/v1/threat-intel/generate-report"
+FAKE_KEY = "sk-test-not-a-real-key-generate-0000"
+RESEARCH = "Summary: RESEARCH-MARK\nMISTAKES: none\nFRICTION: none\nWISHES: none\n"
+REPORT = "# CVE-2026-1 — REPORT-TITLE\n\n## Executive Summary\n\nREPORT-MARK.\n"
+
+
+class FakeAdapter:
+    """Records every prompt; nothing leaves the process."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.replies: dict[str, Any] = {"gpt-research": RESEARCH, "gpt-writer": REPORT}
+        self.after_research: Any = None
+
+    async def complete(
+        self, api_key: str, model: str, prompt: str, max_output_tokens: int, **_: Any
+    ) -> AdapterUsage:
+        self.calls.append((model, prompt))
+        reply = self.replies[model]
+        if isinstance(reply, BaseException):
+            raise reply
+        if model == "gpt-research" and self.after_research is not None:
+            await self.after_research()
+        return AdapterUsage(input_tokens=10, output_tokens=5, text=reply)
+
+    @property
+    def models(self) -> list[str]:
+        return [model for model, _ in self.calls]
+
+
+@pytest.fixture
+def adapter(monkeypatch: pytest.MonkeyPatch) -> FakeAdapter:
+    fake = FakeAdapter()
+    monkeypatch.setattr(gateway, "get_adapter", lambda _provider: fake)
+    return fake
+
+
+@pytest.fixture
+async def configured(db_session: AsyncSession) -> None:
+    db_session.add(
+        AiProviderConfig(
+            provider=AiProvider.OPENAI, credentials_encrypted=encrypt_config({"api_key": FAKE_KEY})
+        )
+    )
+    await db_session.flush()
+    db_session.add(
+        AiSettingsRecord(
+            id=1,
+            research_provider=AiProvider.OPENAI,
+            research_model="gpt-research",
+            writer_provider=AiProvider.OPENAI,
+            writer_model="gpt-writer",
+        )
+    )
+    for model in ("gpt-research", "gpt-writer"):
+        db_session.add(
+            AiModelPricing(
+                provider="openai",
+                model=model,
+                input_usd_per_mtok=Decimal("1"),
+                output_usd_per_mtok=Decimal("1"),
+            )
+        )
+    await db_session.commit()
+
+
+@pytest.fixture
+async def item(db_session: AsyncSession) -> ThreatIntelItem:
+    row = ThreatIntelItem(
+        dedupe_key="k1",
+        source_name="NVD",
+        item_type="cve",
+        cve_id="CVE-2026-1",
+        title="CVE-2026-1: title",
+        link="https://nvd.nist.gov/vuln/detail/CVE-2026-1",
+        description="FEED-BODY-MARK",
+        tlp="clear",
+    )
+    db_session.add(row)
+    await db_session.commit()
+    return row
+
+
+@pytest.fixture
+async def admin(app: FastAPI, db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+    user = User(username="ti-admin", password_hash="x", role=UserRole.admin)
+    db_session.add(user)
+    await db_session.commit()
+
+    async def authenticate() -> User:
+        return user
+
+    app.dependency_overrides[get_current_auth] = authenticate
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.pop(get_current_auth, None)
+
+
+async def rows(db: AsyncSession, model: type) -> list[Any]:
+    return list(
+        (await db.execute(select(model).execution_options(populate_existing=True))).scalars()
+    )
+
+
+async def ai_events(db: AsyncSession) -> list[AuditEvent]:
+    found = [e for e in await rows(db, AuditEvent) if e.action == "ai.request"]
+    return sorted(found, key=lambda e: e.occurred_at)
+
+
+def body(item: ThreatIntelItem) -> dict[str, Any]:
+    return {"item_id": str(item.id)}
+
+
+# ── Success ────────────────────────────────────────────────────────────────
+
+
+async def test_one_click_sends_two_audited_requests_and_saves_a_report(
+    admin, db_session, configured, item, adapter
+) -> None:
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 200, response.text
+    [report] = await rows(db_session, Report)
+    assert response.json() == {
+        "report_id": str(report.id),
+        "item_id": str(item.id),
+        "title": "CVE-2026-1 — REPORT-TITLE",
+    }
+    assert report.is_ai_generated is True
+    assert (report.ai_provider, report.ai_model) == ("openai", "gpt-writer")
+    assert report.source_url == item.link
+    assert report.tlp is None  # never auto-marked as shareable
+    assert "REPORT-MARK" in report.content
+
+    assert adapter.models == ["gpt-research", "gpt-writer"]
+    assert "FEED-BODY-MARK" in adapter.calls[0][1]
+    assert "RESEARCH-MARK" in adapter.calls[1][1]
+    assert "MISTAKES" not in adapter.calls[1][1]
+
+    events = await ai_events(db_session)
+    assert [(e.summary["operation"], e.outcome) for e in events] == [
+        ("threat_research", "initiated"),
+        ("threat_research", "succeeded"),
+        ("report_write", "initiated"),
+        ("report_write", "succeeded"),
+    ]
+    for started, ended in ((events[0], events[1]), (events[2], events[3])):
+        assert ended.summary["initiated_event_id"] == str(started.id)
+        assert started.summary["item_id"] == str(item.id)
+    records = await rows(db_session, AiUsageRecord)
+    assert sorted(r.action for r in records) == ["report_write", "threat_research"]
+    assert {r.status for r in records} == {"succeeded"}
+    [generated] = [
+        e for e in await rows(db_session, AuditEvent) if e.action == "threat_intel.generate_report"
+    ]
+    assert (generated.outcome, generated.resource_id) == ("succeeded", str(report.id))
+
+
+async def test_audit_and_usage_hold_no_content(
+    admin, db_session, configured, item, adapter
+) -> None:
+    await admin.post(URL, json=body(item))
+    dumped = ""
+    for table in (AuditEvent.__table__, AiUsageRecord.__table__):
+        found = (await db_session.execute(select(table))).all()
+        assert found
+        dumped += json.dumps([list(row) for row in found], default=str)
+    for secret in ("FEED-BODY-MARK", "RESEARCH-MARK", "REPORT-MARK", "REPORT-TITLE", FAKE_KEY):
+        assert secret not in dumped
+
+
+async def test_audit_is_written_before_each_dispatch(
+    admin, db_session, configured, item, adapter
+) -> None:
+    seen: list[list[str]] = []
+    original = adapter.complete
+
+    async def spy(*args: Any, **kwargs: Any) -> AdapterUsage:
+        seen.append([e.outcome for e in await ai_events(db_session)])
+        return await original(*args, **kwargs)
+
+    adapter.complete = spy
+    await admin.post(URL, json=body(item))
+    assert seen == [["initiated"], ["initiated", "succeeded", "initiated"]]
+
+
+# ── Refused before anything leaves ─────────────────────────────────────────
+
+
+async def test_unknown_item_is_404(admin, db_session, configured, adapter) -> None:
+    response = await admin.post(URL, json={"item_id": str(uuid.uuid4())})
+    assert response.status_code == 404
+    assert adapter.calls == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"item": {"title": "TLP:RED internal"}},
+        {"content": "x"},
+        {"prompt": "x"},
+        {"research": "x"},
+        {"title": "x"},
+    ],
+)
+async def test_client_content_is_rejected(admin, configured, item, adapter, extra) -> None:
+    response = await admin.post(URL, json={**body(item), **extra})
+    assert response.status_code == 422
+    assert adapter.calls == []
+
+
+async def test_item_without_id_is_rejected(admin, configured, adapter) -> None:
+    response = await admin.post(URL, json={"item": {"title": "Example"}})
+    assert response.status_code == 422
+    assert adapter.calls == []
+
+
+async def test_report_id_is_not_an_item_id(admin, db_session, configured, adapter) -> None:
+    report = Report(title="Internal", origin=ReportOrigin.INTERNAL, tlp="clear")
+    db_session.add(report)
+    await db_session.commit()
+    response = await admin.post(URL, json={"item_id": str(report.id)})
+    assert response.status_code == 404
+    assert adapter.calls == []
+
+
+async def test_api_key_is_refused(client, db_session, configured, item, adapter) -> None:
+    response = await client.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Interactive user session required"
+    assert adapter.calls == []
+    assert await rows(db_session, AiUsageRecord) == []
+
+
+async def test_non_admin_is_denied_and_audited(app, client, db_session, item, adapter) -> None:
+    async with non_admin_client(app) as user:
+        assert (await user.post(URL, json=body(item))).status_code == 403
+    assert adapter.calls == []
+    [event] = [
+        e for e in await rows(db_session, AuditEvent) if e.action == "threat_intel.generate_report"
+    ]
+    assert event.outcome == "denied"
+
+
+async def test_requires_configured_roles(admin, item, adapter) -> None:
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 409
+    assert response.json()["category"] == "not_configured"
+    assert adapter.calls == []
+
+
+@pytest.mark.parametrize("tlp", [None, "amber", "red"])
+async def test_restricted_item_sends_nothing(
+    admin, db_session, configured, item, adapter, tlp
+) -> None:
+    item.tlp = tlp
+    await db_session.commit()
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_forbidden"
+    assert adapter.calls == []
+    assert await rows(db_session, AiUsageRecord) == []
+    assert [e.outcome for e in await ai_events(db_session)] == ["failed"]
+
+
+async def test_item_restricted_between_stages_never_reaches_the_writer(
+    admin, db_session, configured, item, adapter
+) -> None:
+    async def restrict() -> None:
+        item.tlp = "red"
+        await db_session.commit()
+
+    adapter.after_research = restrict
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_forbidden"
+    assert adapter.models == ["gpt-research"]
+    assert [r.action for r in await rows(db_session, AiUsageRecord)] == ["threat_research"]
+    assert await rows(db_session, Report) == []
+
+
+async def test_item_changed_between_stages_never_reaches_the_writer(
+    admin, db_session, configured, item, adapter
+) -> None:
+    async def change() -> None:
+        item.description = "swapped"
+        await db_session.commit()
+
+    adapter.after_research = change
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_not_approved"
+    assert adapter.models == ["gpt-research"]
+    assert await rows(db_session, Report) == []
+
+
+async def test_item_deleted_between_stages_is_404(
+    admin, db_session, configured, item, adapter
+) -> None:
+    async def remove() -> None:
+        await db_session.delete(item)
+        await db_session.commit()
+
+    adapter.after_research = remove
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 404
+    assert adapter.models == ["gpt-research"]
+    assert await rows(db_session, Report) == []
+
+
+# ── Audit fails closed ─────────────────────────────────────────────────────
+
+
+def break_initiated_audit(monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    original = audit.record_independent
+
+    async def failing(**kwargs: Any) -> Any:
+        summary = kwargs.get("summary") or {}
+        if (
+            kwargs["outcome"] == audit.AuditOutcome.INITIATED
+            and summary.get("operation") == operation
+        ):
+            raise audit.AuditWriteError("down")
+        return await original(**kwargs)
+
+    monkeypatch.setattr(audit, "record_independent", failing)
+
+
+@pytest.mark.parametrize(
+    ("operation", "sent"),
+    [("threat_research", []), ("report_write", ["gpt-research"])],
+)
+async def test_audit_failure_sends_nothing(
+    admin, db_session, configured, item, adapter, monkeypatch, operation, sent
+) -> None:
+    break_initiated_audit(monkeypatch, operation)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Audit log unavailable"}
+    assert adapter.models == sent
+    # A reservation that never left is released, not recorded.
+    assert len(await rows(db_session, AiUsageRecord)) == len(sent)
+    assert await rows(db_session, Report) == []
+
+
+# ── Failures after dispatch ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("model", "sent"),
+    [("gpt-research", ["gpt-research"]), ("gpt-writer", ["gpt-research", "gpt-writer"])],
+)
+async def test_provider_error_saves_no_report(
+    admin, db_session, configured, item, adapter, model, sent
+) -> None:
+    adapter.replies[model] = AiAdapterError(make_ai_error(AiErrorCategory.RATE_LIMITED))
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 502
+    assert response.json()["category"] == "rate_limited"
+    assert adapter.models == sent
+    assert await rows(db_session, Report) == []
+    last = (await ai_events(db_session))[-1]
+    assert (last.outcome, last.summary["error_code"]) == ("failed", "rate_limited")
+
+
+@pytest.mark.parametrize("model", ["gpt-research", "gpt-writer"])
+@pytest.mark.parametrize("reply", [None, "  \n"])
+async def test_empty_output_saves_no_report(
+    admin, db_session, configured, item, adapter, model, reply
+) -> None:
+    adapter.replies[model] = reply
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 502
+    assert await rows(db_session, Report) == []
+    assert (await ai_events(db_session))[-1].summary["error_code"] == "empty_output"
+
+
+@pytest.mark.parametrize(
+    ("action", "sent"),
+    [("threat_research", 1), ("report_write", 2)],
+)
+async def test_truncated_output_saves_no_report(
+    admin, db_session, configured, item, adapter, monkeypatch, action, sent
+) -> None:
+    original = gateway.run_inference
+
+    async def truncating(*args: Any, **kwargs: Any) -> Any:
+        result = await original(*args, **kwargs)
+        fields = {name: getattr(result, name) for name in result.__dataclass_fields__}
+        return SimpleNamespace(**{**fields, "truncated": kwargs["action"].value == action})
+
+    monkeypatch.setattr(gateway, "run_inference", truncating)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 502
+    assert "max_output_tokens" in response.json()["detail"]
+    assert len(adapter.calls) == sent
+    assert await rows(db_session, Report) == []
+    assert (await ai_events(db_session))[-1].summary["error_code"] == "output_truncated"
+
+
+async def test_unexpected_adapter_error_is_audited_as_failed(
+    admin, db_session, configured, item, adapter
+) -> None:
+    adapter.replies["gpt-writer"] = RuntimeError("boom")
+    with pytest.raises(RuntimeError):
+        await admin.post(URL, json=body(item))
+    last = (await ai_events(db_session))[-1]
+    assert (last.outcome, last.summary["error_code"]) == ("failed", "internal_error")
+    assert await rows(db_session, Report) == []
+
+
+async def test_gateway_rejection_is_reported(admin, db_session, configured, item, adapter) -> None:
+    await db_session.execute(AiModelPricing.__table__.delete())
+    await db_session.commit()
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 409
+    assert response.json()["category"] == "model_blocked_unpriced"
+    assert adapter.calls == []
+    assert [e.outcome for e in await ai_events(db_session)] == ["failed"]
+
+
+async def test_unsafe_stored_link_is_not_saved_on_the_report(
+    admin, db_session, configured, item, adapter
+) -> None:
+    item.link = "javascript:alert(1)"
+    await db_session.commit()
+    assert (await admin.post(URL, json=body(item))).status_code == 200
+    [report] = await rows(db_session, Report)
+    assert report.source_url is None
+    assert "javascript:" not in adapter.calls[0][1]
+
+
+async def test_feed_items_stay_out_of_the_generic_preview(admin, item) -> None:
+    response = await admin.post(
+        "/api/v1/ai/outbound/preview",
+        json={
+            "provider": "openai",
+            "model": "gpt-test",
+            "refs": [{"type": "feed_item", "id": str(item.id)}],
+        },
+    )
+    assert response.status_code == 422
