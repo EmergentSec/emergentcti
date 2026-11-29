@@ -1,0 +1,24 @@
+Summary:
+  Black Basta affiliates use QR-code phishing and Teams calls to deploy Cobalt Strike; Red Hat and VMware ESXi hosts are encrypted.
+
+Key facts:
+  - CVSS / severity: N/A
+  - Affected: organizations in healthcare, finance and retail
+  - Patched in: no patch yet (technique, not a flaw)
+  - Exploited in the wild: yes, confirmed by two IR vendors
+  - Remotely reachable pre-auth: no, needs user interaction
+
+MITRE techniques exercised:
+  - T1566.002: Spearphishing Link
+  - T1219: Remote Access Software
+  - T1486: Data Encrypted for Impact
+
+Sources cited:
+  - https://ir.example/black-basta-2026: IR report
+  - https://www.redhat.com/security: hardening
+
+Open questions / uncertain items:
+  - Overlap with the Cactus group: uncertain
+
+Recommended next step:
+  - Hunt for Quick Assist launches followed by unsigned DLL loads.

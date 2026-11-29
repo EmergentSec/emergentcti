@@ -1,0 +1,20 @@
+Summary:
+  A phishing kit sold as 'Amber Panda' (unrelated to other Amber-named groups) proxies Microsoft 365 logins.
+
+Key facts:
+  - Affected: Microsoft 365 tenants without phishing-resistant MFA
+  - Exploited in the wild: yes
+  - Colour-coded panel: green = session captured, red = blocked, amber = pending MFA
+
+MITRE techniques exercised:
+  - T1557: Adversary-in-the-Middle
+  - T1111: MFA Interception
+
+Sources cited:
+  - https://blog.example/amber-panda: kit analysis
+
+Open questions / uncertain items:
+  - Operator attribution
+
+Recommended next step:
+  - Require FIDO2 and alert on impossible travel.

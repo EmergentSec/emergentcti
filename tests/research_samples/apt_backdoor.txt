@@ -1,0 +1,21 @@
+Summary:
+  UNC-0000 uses a Go backdoor with TLS-pinned C2 and a clear-text fallback; limited, targeted use against telecoms.
+
+Key facts:
+  - Affected: telecom edge routers
+  - Exploited in the wild: yes, limited
+  - C2: 203.0.113.7:443, TLS 1.3; fallback HTTP in clear text
+
+MITRE techniques exercised:
+  - T1071.001: Web Protocols
+  - T1573: Encrypted Channel
+
+Sources cited:
+  - https://mandiant.example/unc0000: report
+  - https://attack.mitre.org/techniques/T1573/: technique
+
+Open questions / uncertain items:
+  - Attribution: sources disagree, so none is stated
+
+Recommended next step:
+  - Hunt for the JA4 hash and review router images.

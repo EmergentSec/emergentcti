@@ -62,5 +62,7 @@ Recommended next step:
 
 - Do not invent CVE details.
 - Do not invent detections.
+- Do not write, quote or discuss sharing markings or handling caveats, and do not
+  cite pages about them. The application handles them separately.
 - Do not speculate about attribution when sources disagree.
 - Stay focused on the asked subject.

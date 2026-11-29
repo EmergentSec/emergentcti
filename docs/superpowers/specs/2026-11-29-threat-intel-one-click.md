@@ -69,8 +69,12 @@ the tightest input wins (the observable rule). Text can only tighten.
 
 Scanned at fetch: title, description, source name, item type, CVE id, link,
 severity, published date (whole, before any cut) and RSS categories (scheme, term
-and label; they are neither stored nor sent). Scanned again before each provider
-call: every field that is sent.
+and label; they are neither stored nor sent). Scanned again before each
+provider call: every field that is sent, **including the research text** given to
+the writer (the whole text, before its cut). A marked or ambiguous answer is
+`sharing_forbidden`: the writer is not called and no Report is saved, the research
+call stays accounted, and the writer's `ai.request` is recorded `failed`. The
+researcher skill tells the model not to write or discuss sharing markings.
 
 Before scanning, entities are decoded, HTML tags and comments removed,
 compatibility forms, look-alike letters and combining marks folded, and
@@ -82,6 +86,22 @@ Unspecified: none, an unknown word, or several ("CLEAR/RED" counts as RED). AMBE
 and RED are accepted through any short gap; CLEAR and GREEN need punctuation such
 as `:` `-` `(` or a space on the same line. Tag attributes count when they hold a
 known marking or `TLP:`/`TLP=`, but not for a bare "tlp" (links to definitions).
+
+**After a CLEAR or GREEN marking**, anything that continues it makes it Unspecified
+(a tighter known marking in the list still wins):
+
+- a conjunction (`and`, `or`, `to`, …) or any separator outside ordinary prose
+  punctuation (`/ | , ; & + =`, …), whatever follows, even another known marking;
+- a word glued on with `-`, `_`, `:` or `=` (`CLEAR-RESTRICTED`);
+- a known marking, or a word that qualifies it (`unknown`, `restricted`, `but`, …);
+- a continuation of more than 12 words.
+
+It is complete, and what follows is prose, after a new line, the end of a
+sentence, the closing bracket around the whole statement ("(TLP:CLEAR), v2"), or
+a space, spaced dash, colon or bracket before an ordinary word ("TLP:CLEAR -
+Advisory"). A new `TLP` label is judged by itself. So "TLP:CLEAR. Update now" is
+CLEAR, but "TLP:CLEAR and patch your systems" and "TLP:CLEAR, published Monday"
+are refused: no word list can tell "and patch" from "and embargoed".
 
 This refuses some harmless items: text that mentions TLP without stating one
 marking, including "for more on the Traffic Light Protocol, see cisa.gov/tlp".
@@ -176,7 +196,7 @@ severity|null, cvss_score|null, published|null, tlp|null, fetched_at}`.
 | 401 | `{detail}`: not signed in |
 | 402 | `budget_exceeded` |
 | 403 | `{detail}`: not an admin, or an API key |
-| 403 | `sharing_forbidden` (TLP) or `sharing_not_approved` (item changed, or no longer an active admin) |
+| 403 | `sharing_forbidden` (TLP of the item or of the research) or `sharing_not_approved` (item changed, or no longer an active admin) |
 | 404 | `{detail: "Feed item not found"}` |
 | 409 | `not_configured` or `model_blocked_unpriced` |
 | 422 | validation |

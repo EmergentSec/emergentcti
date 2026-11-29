@@ -397,6 +397,32 @@ async def test_item_changed_between_stages_never_reaches_the_writer(
     assert await rows(db_session, Report) == []
 
 
+@pytest.mark.parametrize(
+    "reply", ["TLP:RED\nRestricted research details.", "TLP:CLEAR or UNKNOWN", "See the TLP note."]
+)
+async def test_marked_research_never_reaches_the_writer(
+    admin, db_session, configured, item, adapter, reply
+) -> None:
+    adapter.replies["gpt-research"] = reply
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_forbidden"
+    assert adapter.models == ["gpt-research"]
+    assert await rows(db_session, Report) == []
+    records = await rows(db_session, AiUsageRecord)
+    assert [(r.action, r.status, r.billable) for r in records] == [
+        ("threat_research", "succeeded", "yes")
+    ]
+    assert [
+        (e.summary["operation"], e.outcome, e.summary.get("error_code"))
+        for e in await ai_events(db_session)
+    ] == [
+        ("threat_research", "initiated", None),
+        ("threat_research", "succeeded", None),
+        ("report_write", "failed", "sharing_forbidden"),
+    ]
+
+
 async def test_item_deleted_between_stages_is_404(
     admin, db_session, configured, item, adapter
 ) -> None:

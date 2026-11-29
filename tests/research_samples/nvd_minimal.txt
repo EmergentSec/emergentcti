@@ -1,0 +1,21 @@
+Summary:
+  CVE-2026-1 is a buffer overflow in an embedded web server. Little is public.
+
+Key facts:
+  - CVSS / severity: 8.8 HIGH (v3.1, NVD)
+  - Affected: unknown versions
+  - Patched in: no patch yet
+  - Public PoC: no
+  - Exploited in the wild: unknown
+
+MITRE techniques exercised:
+  - T1190: Exploit Public-Facing Application
+
+Sources cited:
+  - https://nvd.nist.gov/vuln/detail/CVE-2026-1: description
+
+Open questions / uncertain items:
+  - Affected versions: vendor has not published them
+
+Recommended next step:
+  - Restrict management access until the vendor responds.

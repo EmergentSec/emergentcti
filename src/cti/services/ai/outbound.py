@@ -861,7 +861,8 @@ async def approve_feed_writer(
 ) -> ApprovedOutbound:
     """Approve sending the item and its research to the writer model.
 
-    Reloads the user and the item and re-checks TLP. A user who is no longer an
+    Reloads the user and the item and re-checks TLP, for the research as well:
+    a marking the model wrote or copied is ``sharing_forbidden``. A user who is no longer an
     active admin, an item that changed since research, or research held by
     another actor, is ``sharing_not_approved``.
     """
@@ -873,6 +874,10 @@ async def approve_feed_writer(
     payload = await _shareable_feed_payload(db, research.item_id)
     if not hmac.compare_digest(_fingerprint(payload), research.item_fingerprint):
         raise SharingNotApprovedError
+    # The whole text, not only what the limit lets through.
+    marking = await asyncio.to_thread(feed_item_marking, str(payload["tlp"]), research.text)
+    if not is_shareable(marking, EXTERNAL_AI):
+        raise SharingForbiddenError
     research_payload = {
         "kind": "research_output",
         "research": _feed_text(research.text, FEED_RESEARCH_MAX_CHARS),
