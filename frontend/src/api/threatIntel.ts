@@ -1,5 +1,6 @@
 // Shared contract: docs/superpowers/specs/2026-11-29-threat-intel-one-click.md
 import api from './client'
+import { TLP_VALUES } from '@/lib/tlp'
 import type { Tlp } from '@/types/tlp'
 
 export interface ThreatIntelSkill {
@@ -60,6 +61,21 @@ function assertShape(ok: boolean): void {
   if (!ok) throw new Error('Unexpected response from the server.')
 }
 
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const isText = (value: unknown): boolean => typeof value === 'string'
+const isTextOrNull = (value: unknown): boolean => value === null || isText(value)
+
+/** The fields the panel reads. The API sends every key, so a missing one is not null. */
+function isItem(item: ThreatIntelItem | null): boolean {
+  return (
+    !!item &&
+    [item.id, item.source_name, item.item_type, item.title, item.description].every(isText) &&
+    [item.cve_id, item.link, item.severity, item.published].every(isTextOrNull) &&
+    (item.cvss_score === null || typeof item.cvss_score === 'number') &&
+    (item.tlp === null || TLP_VALUES.includes(item.tlp))
+  )
+}
+
 export async function listThreatIntelSkills(): Promise<ThreatIntelSkill[]> {
   const { data } = await api.get<ThreatIntelSkill[]>(`${BASE}/skills`)
   return data
@@ -68,16 +84,22 @@ export async function listThreatIntelSkills(): Promise<ThreatIntelSkill[]> {
 export async function listThreatIntelItems(page: number, size: number): Promise<ThreatIntelItemPage> {
   const { data } = await api.get<ThreatIntelItemPage>(`${BASE}/items`, { params: { page, size } })
   assertShape(
-    typeof data?.total === 'number' &&
+    [data?.total, data?.page, data?.size].every((value) => typeof value === 'number') &&
       Array.isArray(data.items) &&
-      data.items.every((item) => typeof item?.id === 'string' && typeof item.title === 'string'),
+      data.items.every(isItem),
   )
   return data
 }
 
 export async function fetchThreatIntelFeeds(): Promise<FeedFetchResponse> {
   const { data } = await api.post<FeedFetchResponse>(`${BASE}/fetch`)
-  assertShape(typeof data?.total_items === 'number')
+  assertShape(
+    typeof data?.total_items === 'number' &&
+      isText(data.timestamp) &&
+      data.summary !== null &&
+      typeof data.summary === 'object' &&
+      Array.isArray(data.items),
+  )
   return data
 }
 
@@ -88,9 +110,9 @@ export async function generateThreatIntelReport(itemId: string): Promise<Generat
     { item_id: itemId },
     { timeout: GENERATE_REPORT_TIMEOUT_MS },
   )
-  // The id becomes a link: no dots or path characters.
+  // The report id becomes a link.
   assertShape(
-    typeof data?.report_id === 'string' && /^[\w-]+$/.test(data.report_id) && typeof data.title === 'string',
+    isText(data?.title) && isText(data.report_id) && UUID.test(data.report_id) && data.item_id === itemId,
   )
   return data
 }

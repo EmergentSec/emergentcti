@@ -462,6 +462,14 @@ describe('sharing', () => {
     },
   )
 
+  it('never treats a missing tlp key as shareable', async () => {
+    const { tlp: _dropped, ...rest } = item()
+    stored(rest as ThreatIntelItem)
+    renderPanel()
+    await select()
+    expect(generateButton().disabled).toBe(true)
+  })
+
   it('exposes the blocked reason on the select and in a live region', async () => {
     stored(item(), item({ id: 'red', title: 'Restricted', tlp: 'red' }))
     renderPanel()
@@ -698,6 +706,7 @@ describe('generate errors', () => {
 
 /** Runs the real API functions against a stubbed HTTP client. */
 describe('a 200 response that is not what the API sends', () => {
+  const saved = { ...GENERATED, report_id: '3f2b8c1e-5a4d-4e6f-8a7b-9c0d1e2f3a4b' }
   let actual: typeof threatIntelApi
 
   beforeEach(async () => {
@@ -711,13 +720,19 @@ describe('a 200 response that is not what the API sends', () => {
     ['an empty body', ''],
     ['null', null],
     ['an empty object', {}],
-    ['a missing report id', { item_id: 'item-1', title: 'Deep dive' }],
-    ['a numeric report id', { ...GENERATED, report_id: 7 }],
-    ['an empty report id', { ...GENERATED, report_id: '' }],
-    ['a relative report id', { ...GENERATED, report_id: '..' }],
-    ['a report id with a path', { ...GENERATED, report_id: 'rep-1/../x' }],
-    ['a title that is not text', { ...GENERATED, title: {} }],
-    ['a missing title', { report_id: 'rep-1', item_id: 'item-1' }],
+    ['a missing report id', { ...saved, report_id: undefined }],
+    ['a numeric report id', { ...saved, report_id: 7 }],
+    ['an empty report id', { ...saved, report_id: '' }],
+    ['a relative report id', { ...saved, report_id: '..' }],
+    ['a report id with a path', { ...saved, report_id: 'rep-1/../x' }],
+    ['a report id in a list', { ...saved, report_id: [saved.report_id] }],
+    ['a report id that is not a UUID', { ...saved, report_id: 'rep-1' }],
+    ['text around the report id', { ...saved, report_id: `x${saved.report_id}` }],
+    ['text after the report id', { ...saved, report_id: `${saved.report_id}x` }],
+    ['a missing item id', { ...saved, item_id: undefined }],
+    ['another item id', { ...saved, item_id: 'item-2' }],
+    ['a title that is not text', { ...saved, title: {} }],
+    ['a missing title', { ...saved, title: undefined }],
   ])('leaves the outcome of generate unknown for %s', async (_name, data) => {
     vi.spyOn(client, 'post').mockResolvedValue({ data })
     api.generateThreatIntelReport.mockImplementation(actual.generateThreatIntelReport)
@@ -735,6 +750,10 @@ describe('a 200 response that is not what the API sends', () => {
     ['HTML', '<!doctype html>'],
     ['null', null],
     ['a total that is not a number', { ...FETCHED, total_items: {} }],
+    ['a missing timestamp', { ...FETCHED, timestamp: undefined }],
+    ['a missing summary', { ...FETCHED, summary: undefined }],
+    ['a null summary', { ...FETCHED, summary: null }],
+    ['missing items', { ...FETCHED, items: undefined }],
   ])('leaves the outcome of a fetch unknown for %s', async (_name, data) => {
     vi.spyOn(client, 'post').mockResolvedValue({ data })
     api.fetchThreatIntelFeeds.mockImplementation(actual.fetchThreatIntelFeeds)
