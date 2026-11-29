@@ -151,6 +151,10 @@ New `AiErrorCategory` values: `budget_exceeded`, `concurrency_limit`, `local_rat
 
 ## T2: outbound-content guard (`cti/services/ai/outbound.py`)
 
+> One exception exists: server-fetched feed items, in
+> `2026-11-29-threat-intel-one-click.md`. It does not extend to any other data.
+> Only this module may construct `ApprovedOutbound` (enforced by test).
+
 For future report-generation and enrichment. No feature sends content yet, so this ships as the
 enforced building block plus a preview endpoint.
 

@@ -187,7 +187,9 @@ Callers pass an explicit, minimal summary; `sanitize_summary` also enforces:
 | ~~`settings.update`~~ | `settings` | Retired in #36: `PUT /settings/config` was removed; old rows stay listable |
 | `ai_provider.key_save` / `ai_provider.delete` | `ai_provider` | `/settings/ai/providers/{p}` (never the key) |
 | `ai_default.set` / `ai_default.clear` | `ai_default` | `/settings/ai/default` |
-| `ai.request` | `ai_provider` | check / models / inference-test |
+| `ai.request` | `ai_provider` | check / models / inference-test / threat-intel research and writing |
+| `threat_intel.fetch` | `threat_intel` | `/threat-intel/fetch` (counts only) |
+| `threat_intel.generate_report` | `threat_intel` | `/threat-intel/generate-report` (resource_id = report id on success, item id on failure; never the title) |
 | `retention.observables_cleanup` | `retention` | scheduler |
 | `audit.retention_cleanup` | `audit` | scheduler |
 
