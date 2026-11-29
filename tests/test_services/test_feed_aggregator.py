@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -54,6 +55,24 @@ def short_deadline(feed: FeedAggregator) -> None:
     feed.FETCH_TIMEOUT_SECONDS = 0.1
     # Keep the outer bound out of the way: the deadline itself must interrupt.
     feed.FETCH_ABANDON_GRACE_SECONDS = STALL_SECONDS
+
+
+PUBLIC, PRIVATE = "93.184.215.14", "10.1.2.3"
+
+
+@pytest.fixture(autouse=True)
+def names(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[str]]:
+    """Name resolution without a network: every unlisted name is public."""
+    table: dict[str, list[str]] = {}
+
+    def resolve(host: str) -> list[str]:
+        try:
+            return [str(ipaddress.ip_address(host))]
+        except ValueError:
+            return table.get(host, [PUBLIC])
+
+    monkeypatch.setattr(FeedAggregator, "_resolve", staticmethod(resolve))
+    return table
 
 
 def aggregator(tmp_path: Path, **config: object) -> FeedAggregator:
@@ -680,3 +699,153 @@ def test_msrc_lookup_sets_the_severity(tmp_path: Path, httpx_mock: HTTPXMock) ->
     )
     (item,) = feed.fetch_vendor_advisories()
     assert (item["severity"], item["cvss_score"]) == ("HIGH", 7.5)
+
+
+# ── Where a response came from ─────────────────────────────────────────────
+
+SHIPPED = "https://feed.example/rss"
+
+
+def redirect(mock: HTTPXMock, url: str, location: str) -> None:
+    mock.add_response(url=url, status_code=302, headers={"Location": location})
+
+
+def test_items_name_the_origin_that_served_them(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
+    feed = aggregator(
+        tmp_path, rss_feeds=[{"name": n, "url": f"https://u:p@{n}.example:8443/?k=1"} for n in "ab"]
+    )
+    for name in "ab":
+        redirect(httpx_mock, f"https://u:p@{name}.example:8443/?k=1", "https://c.example/rss")
+    httpx_mock.add_response(url="https://c.example/rss", text=rss("A"))
+    httpx_mock.add_response(url="https://c.example/rss", text=rss("B"))
+    report = feed.aggregate(save_state=False)
+    assert {i["fetched_from"] for i in report["items"]} == {"https://c.example"}
+
+
+@pytest.mark.parametrize(
+    ("url", "origin"),
+    [
+        (SHIPPED, "https://feed.example"),
+        ("https://feed.example:443/rss", "https://feed.example"),
+        ("https://u:S3CRET@feed.example:8443/rss?token=S3CRET", "https://feed.example:8443"),
+        ("http://FEED.example/rss", "http://feed.example"),
+    ],
+)
+def test_origin_holds_no_credentials(
+    tmp_path: Path, httpx_mock: HTTPXMock, url: str, origin: str
+) -> None:
+    httpx_mock.add_response(text=rss("A"))
+    report = aggregator(tmp_path, rss_feeds=[{"url": url}]).aggregate(save_state=False)
+    assert [i["fetched_from"] for i in report["items"]] == [origin]
+
+
+def test_vendor_and_nvd_items_name_their_origin(
+    tmp_path: Path, httpx_mock: HTTPXMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cti.services.threat_intel.feed_aggregator.time.sleep", lambda _: None)
+    feed = aggregator(tmp_path, nvd={"enabled": True}, vendors=[{"name": "Cisco"}])
+    httpx_mock.add_response(
+        url=NVD_URL, json={"vulnerabilities": [{"cve": {"id": "CVE-2026-1234"}}]}
+    )
+    cisco = "https://sec.cloudapps.cisco.com/security/center/events.x?mode=rssfeed"
+    redirect(httpx_mock, cisco, "https://elsewhere.example/rss")
+    httpx_mock.add_response(url="https://elsewhere.example/rss", text=rss("C"))
+    report = feed.aggregate(save_state=False)
+    assert {i["source"]: i["fetched_from"] for i in report["items"]} == {
+        "NVD": "https://services.nvd.nist.gov",
+        "Cisco": "https://elsewhere.example",
+    }
+
+
+def test_msrc_lookup_from_another_host_is_ignored(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
+    feed = aggregator(tmp_path)
+    redirect(httpx_mock, MSRC_CVE + "CVE-2026-1", "https://elsewhere.example/cve")
+    httpx_mock.add_response(url="https://elsewhere.example/cve", json={"severity": "Critical"})
+    assert feed._fetch_microsoft_cve_details("CVE-2026-1") is None
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "http://127.0.0.1/rss",
+        "http://10.0.0.5/rss",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.1/rss",
+        "http://224.0.0.1/rss",
+        "http://0.0.0.0/rss",
+        "http://[::1]/rss",
+        "http://[fe80::1]/rss",
+        "http://[fd00::1]/rss",
+        "http://[::ffff:10.0.0.1]/rss",
+        "http://[64:ff9b::a00:1]/rss",
+        "http://[2002:a00:1::]/rss",
+        "http://internal.example/rss",
+        "http://mixed.example/rss",
+        "http://unknown.example/rss",
+    ],
+)
+def test_public_feed_may_not_redirect_inside(
+    tmp_path: Path, httpx_mock: HTTPXMock, names: dict[str, list[str]], target: str
+) -> None:
+    names.update(
+        {
+            "internal.example": [PRIVATE],
+            "mixed.example": [PUBLIC, PRIVATE],
+            "unknown.example": [],
+        }
+    )
+    redirect(httpx_mock, SHIPPED, target)
+    feed = aggregator(tmp_path, rss_feeds=[{"url": SHIPPED}])
+    assert feed.fetch_rss_feeds() == []
+    assert len(httpx_mock.get_requests()) == 1
+
+
+@pytest.mark.parametrize("addresses", [[PUBLIC, PRIVATE], []])
+def test_a_source_that_may_be_public_counts_as_public(
+    tmp_path: Path, httpx_mock: HTTPXMock, names: dict[str, list[str]], addresses: list[str]
+) -> None:
+    """Its owner controls its records, so one private address must not unlock anything."""
+    names["feed.example"] = addresses
+    redirect(httpx_mock, SHIPPED, "http://10.0.0.5/rss")
+    assert aggregator(tmp_path, rss_feeds=[{"url": SHIPPED}]).fetch_rss_feeds() == []
+    assert len(httpx_mock.get_requests()) == 1
+
+
+def test_a_second_hop_may_not_go_inside_either(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
+    redirect(httpx_mock, SHIPPED, "https://hop.example/rss")
+    redirect(httpx_mock, "https://hop.example/rss", "http://10.0.0.5/rss")
+    assert aggregator(tmp_path, rss_feeds=[{"url": SHIPPED}]).fetch_rss_feeds() == []
+    assert len(httpx_mock.get_requests()) == 2
+
+
+@pytest.mark.parametrize("target", ["http://10.0.0.6/rss", "http://wiki.corp/rss", SHIPPED])
+def test_a_feed_configured_inside_still_works(
+    tmp_path: Path, httpx_mock: HTTPXMock, names: dict[str, list[str]], target: str
+) -> None:
+    names["wiki.corp"] = [PRIVATE]
+    url = "http://10.0.0.5/rss"
+    redirect(httpx_mock, url, target)
+    httpx_mock.add_response(url=target, text=rss("Inside"))
+    feed = aggregator(tmp_path, rss_feeds=[{"url": url}])
+    assert [item["title"] for item in feed.fetch_rss_feeds()] == ["Inside"]
+
+
+async def test_the_connected_peer_outranks_name_resolution(
+    tmp_path: Path, names: dict[str, list[str]]
+) -> None:
+    """A name that now answers with a private address was still reached in public."""
+
+    class Stream:
+        def get_extra_info(self, _info: str) -> tuple[str, int]:
+            return (PUBLIC, 443)
+
+    names["rebound.example"] = [PRIVATE]
+    feed = aggregator(tmp_path)
+    reached = httpx.Response(302, extensions={"network_stream": Stream()})
+    assert await feed._is_public("rebound.example", reached)
+    assert not await feed._is_public("rebound.example", httpx.Response(302))
+
+
+def test_oversized_integer_score_is_dropped_not_raised(tmp_path: Path) -> None:
+    normalized = FeedAggregator._normalize_item({"title": "t", "cvss_score": 10**400})
+    assert normalized is not None and normalized["cvss_score"] is None
