@@ -167,13 +167,27 @@ _FILLERS = frozenset(
     "level marking marked classification classified class label labeled labelled color colour code "
     "designation rating status restriction is as at".split()
 )
-_CONJUNCTIONS = frozenset({"and", "or", "to", "through", "amp"})
+_CONJUNCTIONS = frozenset("and or nor to through vs versus amp".split())
+#: Words that qualify the marking before them, even without a list separator.
+_QUALIFIERS = frozenset(
+    "unknown restricted confidential unspecified undetermined classified secret strict internal "
+    "private limited sensitive proprietary embargo embargoed pending tbd but except unless until "
+    "however though not only".split()
+)
 #: What may stand between a label and a permissive marking.
 _CONNECTORS = frozenset(":=-_/()[]{}|\"'`*‐‑‒–—―−>")
-_LIST_CHARACTERS = frozenset("/|,&+;\\")
 _SENTENCE_ENDS = frozenset(".!?")
+_CLOSING = frozenset(")]}")
+#: What may follow a permissive marking without continuing it into a list, next
+#: to whitespace. Any other character (``/ | , ; & + =``, …) makes it ambiguous.
+_PROSE_CHARACTERS = frozenset(
+    ".!?()[]{}\"'`*#<>_:-\u2013\u2014\u201c\u201d\u2018\u2019\u00ab\u00bb"
+)
+#: Directly between two words, these join them: ``CLEAR-RESTRICTED``.
+_JOINERS = frozenset("-_:=\u2010\u2011")
 _MAX_GAP = 40
 _MAX_WORDS_BEFORE_MARKING = 6
+_MAX_WORDS_AFTER_MARKING = 12
 
 #: Restrictiveness. Unspecified (``None``) outranks GREEN: it is never sent out.
 _UNSPECIFIED_RANK = 2 * TLP_RANK[Tlp.GREEN] + 1
@@ -244,6 +258,7 @@ def _scan(text: str) -> _Scan:
         connected = True  # Only connectors so far (decides permissive markings).
         separator = False
         newline = False
+        inside = False
         for _ in range(_MAX_WORDS_BEFORE_MARKING):
             if index >= count:
                 return unknown()
@@ -251,6 +266,9 @@ def _scan(text: str) -> _Scan:
             if len(between) > _MAX_GAP:
                 return unknown()
             version_dot = between == "." and words[index].isdigit()
+            inside = (inside or any(c in "([{" for c in between)) and not (
+                inside and any(c in _CLOSING for c in between)
+            )
             for character in () if version_dot else between:
                 if character in _CONNECTORS:
                     separator = True
@@ -265,7 +283,7 @@ def _scan(text: str) -> _Scan:
                 ambiguous = marking in _PERMISSIVE and (
                     not connected or (newline and not separator)
                 )
-                if ambiguous or also_marked(index):
+                if also_marked(index, inside=inside) or ambiguous:
                     unknown()
                 return None
             next_label = label_end(index)
@@ -277,25 +295,64 @@ def _scan(text: str) -> _Scan:
                 return unknown()
         return unknown()
 
-    def also_marked(index: int) -> bool:
-        """Whether another marking directly continues the one before ``index``."""
-        more = False
-        for _ in range(_MAX_WORDS_BEFORE_MARKING):
-            if index >= count:
-                return more
-            between = set(gap(index))
-            if between & _SENTENCE_ENDS or ("\n" in between and not between & _LIST_CHARACTERS):
-                return more
+    def also_marked(index: int, *, inside: bool = False) -> bool:
+        """Whether the marking before word ``index`` is not the only one stated.
+
+        A list separator or conjunction after it always makes it ambiguous, as
+        does a word that qualifies it. Prose does not: after a space, a spaced
+        dash, a bracket, a line or a sentence. Every known marking in the list
+        is collected, so a tighter one still counts. ``inside`` means that the
+        marking itself was opened by a bracket, whose closing ends nothing.
+        """
+        ambiguous = False
+        ended = False  # The line or sentence did.
+        enclosed = False  # The bracket around the whole statement closed.
+        joined = False  # A separator or conjunction came just before.
+        for _ in range(_MAX_WORDS_AFTER_MARKING):
+            start = matches[index - 1].end()
+            end = matches[index].start() if index < count else len(text)
+            between = text[start : min(end, start + _MAX_GAP + 1)]
+            prose = len(between) > _MAX_GAP
+            separated = False
+            for position, character in enumerate(between):
+                following = between[position + 1 : position + 2]
+                if character.isalnum():  # Another script: a word, so prose.
+                    prose = True
+                    break
+                if character == "\n" or (character in _SENTENCE_ENDS and following.isspace()):
+                    ended = ended or not (separated or joined)
+                elif character in _CLOSING:
+                    enclosed = enclosed or not inside
+                elif not character.isspace() and character not in _PROSE_CHARACTERS:
+                    separated = True
+            if index < count and label_end(index) is not None:
+                return ambiguous  # The next label speaks for itself.
+            if between and between[0] in _JOINERS and index < count:
+                separated = separated or not any(c.isspace() for c in between)
+            if separated and not ended and not enclosed:
+                ambiguous = joined = True
+            if index >= count or prose:
+                return ambiguous
             found = marking_at(index)
+            if (found is not None or words[index] in _QUALIFIERS) and ended and not joined:
+                return ambiguous  # A new sentence: "TLP:CLEAR. Red Hat".
             if found is not None:
                 marking, index = found
                 result.found.add(marking)
-                more = True
+                ambiguous, joined = True, False
             elif words[index] in _CONJUNCTIONS:
+                ambiguous = ambiguous or not (ended or enclosed)
+                joined = True
+                index += 1
+            elif words[index] in _QUALIFIERS:
+                ambiguous, joined = True, False
+                index += 1
+            elif ambiguous and joined:
+                joined = False  # An unknown alternative; a known one may follow.
                 index += 1
             else:
-                return more
-        return more
+                return ambiguous
+        return True  # Too long to judge.
 
     def unknown() -> None:
         result.unknown = True

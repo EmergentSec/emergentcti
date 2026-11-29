@@ -9,6 +9,7 @@ does not fail them: far above normal, far below the superlinear versions.
 
 from __future__ import annotations
 
+import random
 import time
 
 import pytest
@@ -154,6 +155,109 @@ def test_text_never_loosens_a_marking(text: str, expected: Tlp | None) -> None:
     assert feed_text.feed_item_marking(None, text) in (None, A, S, R)
 
 
+# ── What may follow a marking ──────────────────────────────────────────────
+
+#: These continue a list of markings, so one known marking is not all there is.
+LIST_SEPARATORS = [
+    " or ", " and ", " and/or ", " nor ", " to ", " through ", " vs ", " or\n", "/", " / ", "|",
+    " | ", ", ", ",", "; ", ";", " + ", "+", " & ", "&amp;", "\\", " ~ ", "=", " = ", "-", "_", ":",
+    "\u2044", "\u2215", "\uff0f", "\u3001", " \u2022 ", " \u00b7 ", "/\n", ",\n", " and or and or ",
+]  # fmt: skip
+#: These also start ordinary prose: only a word that reads as a marking continues the list.
+PROSE_SEPARATORS = [" ", "  ", " - ", " \u2013 ", "\u2014", ": ", " (", ' "', "** ", "* ", ") "]
+NOT_A_MARKING = ["UNKNOWN", "RESTRICTED", "PINK", "FOO", "patch", "EMBARGOED", "7", "REDACTED"]
+READS_AS_A_MARKING = ["UNKNOWN", "RESTRICTED", "CONFIDENTIAL", "UNSPECIFIED", "STRICT", "but not"]
+PROSE = ["Update", "The", "Black", "Patch", "2025", "Redacted", "Clearly", "Это", "報告"]
+PERMISSIVE = [("CLEAR", C), ("GREEN", G), ("WHITE", C)]
+
+
+@pytest.mark.parametrize("separator", LIST_SEPARATORS)
+@pytest.mark.parametrize("label", ["TLP:", "TLP ", "Traffic Light Protocol: "])
+def test_a_list_after_a_permissive_marking_is_never_permissive(label: str, separator: str) -> None:
+    for marking, _ in PERMISSIVE:
+        for tail in ("", " for members", ". End"):
+            for word in NOT_A_MARKING:
+                text = f"{label}{marking}{separator}{word}{tail}"
+                assert feed_text.feed_item_marking("clear", text) is None, text
+            for word, expected in (("AMBER", A), ("RED", R), ("CLEAR", None), ("GREEN", None)):
+                text = f"{label}{marking}{separator}{word}{tail}"
+                assert feed_text.feed_item_marking("clear", text) is expected, text
+        dangling = f"{label}{marking}{separator}"
+        assert feed_text.feed_item_marking("clear", dangling) is None or not separator.strip(
+            "-_:=\n "
+        ), dangling
+
+
+@pytest.mark.parametrize("separator", PROSE_SEPARATORS)
+def test_prose_after_a_permissive_marking(separator: str) -> None:
+    for marking, expected in PERMISSIVE:
+        for word in PROSE:
+            text = f"TLP:{marking}{separator}{word} and more, or less / other text"
+            assert feed_text.feed_item_marking("clear", text) is expected, text
+        for word in READS_AS_A_MARKING:
+            text = f"TLP:{marking}{separator}{word} text"
+            assert feed_text.feed_item_marking("clear", text) is None, text
+        for word, tighter in (("AMBER", A), ("RED", R)):
+            text = f"TLP:{marking}{separator}{word} text"
+            assert feed_text.feed_item_marking("clear", text) is tighter, text
+
+
+FOLLOWED: list[tuple[str, Tlp | None]] = [
+    ("TLP:CLEAR or UNKNOWN", None),
+    ("TLP:CLEAR/UNKNOWN", None),
+    ("TLP:CLEAR / RESTRICTED", None),
+    ("TLP:CLEAR and or and or and or RED", R),
+    ("TLP:CLEAR" + " and or" * 50 + " RED", None),  # budget exhausted
+    ("TLP:CLEAR" + " and or" * 50, None),
+    ("TLP:CLEAR/UNKNOWN/RED", R),
+    ("TLP:CLEAR or UNKNOWN or AMBER", A),
+    ("TLP:(CLEAR) or UNKNOWN", None),
+    ("TLP: [CLEAR], FOO", None),
+    ("(TLP:CLEAR) or UNKNOWN", None),
+    ("(TLP:CLEAR) or RED", R),
+    ("TLP:CLEAR\nor RED", R),
+    ("TLP:CLEAR. Or RED", R),
+    ("TLP:CLEAR.RED", R),
+    ("TLP:CLEAR but do not share", None),
+    ("TLP:CLEAR and patch your systems", None),  # a conjunction: refused, documented
+    ("This is TLP:CLEAR, published Monday", None),  # likewise
+    # Completed markings
+    ("TLP:CLEAR. Update and patch now", C),
+    ("TLP:CLEAR! Update", C),
+    ("TLP:CLEAR. Red Hat and others are affected", C),
+    ("TLP:CLEAR\nAnd so it begins", C),
+    ("TLP:CLEAR.\n\nOr update later", C),
+    ("Advisory (TLP:CLEAR), version 2", C),
+    ("Advisory [TLP:CLEAR] and mitigations", C),
+    ("[TLP:GREEN] CVE-2026-1, CVE-2026-2", G),
+    ("TLP:CLEAR, TLP:GREEN", G),
+    ("TLP:CLEAR / TLP:CLEAR", C),
+    ("TLP:CLEAR (see below)", C),
+    ("TLP:CLEAR - CISA Advisory", C),
+    ("TLP:CLEAR Black Basta, LockBit and others", C),
+    ("report-tlp-clear.pdf", C),
+    ("_TLP:CLEAR_ text", C),
+    ('"TLP:CLEAR"', C),
+    ("TLP:CLEAR", C),
+]
+
+
+@pytest.mark.parametrize(("text", "expected"), FOLLOWED)
+def test_text_after_a_marking(text: str, expected: Tlp | None) -> None:
+    assert feed_text.feed_item_marking("clear", text) is expected
+
+
+def test_random_lists_after_a_marking_are_never_permissive() -> None:
+    rng = random.Random(44)
+    joiners = ["and", "or", "/", "|", ",", ";", "+", "&", "to", "nor"]
+    for _ in range(3_000):
+        chain = " ".join(rng.choices(joiners, k=rng.randint(1, 30)))
+        word = rng.choice(["RED", "AMBER", "UNKNOWN", "PINK", "GREEN", ""])
+        space = rng.choice([" ", "  ", "\u00a0"])
+        text = f"TLP:CLEAR{space}{chain}{space}{word}"
+        assert feed_text.feed_item_marking("clear", text) in (None, A, R), text
+
+
 def test_marking_is_found_in_any_text() -> None:
     assert feed_text.feed_item_marking("clear", "a", None, "b", "TLP:RED") is Tlp.RED
 
@@ -170,6 +274,7 @@ def within(seconds: float, call: object, *args: object) -> object:
     [
         "<", "<b", "<!--", "<!-- -", "&amp;", "&#", "TLP ", "TLP:", "tlp:clear ", "tlp:clear/",
         "t l p ", "traffic light ", "(", "a b ", "\u200b", "<a x='", "T<b>LP</b>", "> <", "level ",
+        "tlp:clear and or ", "and or ", "tlp:clear / x ",
         "tlp level ",
     ],
 )  # fmt: skip
