@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 import api from './client'
 import {
   GENERATE_REPORT_TIMEOUT_MS,
@@ -8,6 +9,28 @@ import {
 } from './threatIntel'
 
 afterEach(() => vi.restoreAllMocks())
+
+describe('generate when the session cannot be renewed', () => {
+  // The panel relies on this to say that generation did not start.
+  it('sends the POST once and rejects with the refresh request', async () => {
+    window.history.replaceState({}, '', '/login') // No redirect from here.
+    const urls: string[] = []
+    const original = api.defaults.adapter
+    api.defaults.adapter = async (config: InternalAxiosRequestConfig) => {
+      urls.push(config.url!)
+      if (config.url === '/auth/refresh') throw new AxiosError('Network Error', AxiosError.ERR_NETWORK, config)
+      const response = { status: 401, data: {}, statusText: '', headers: {}, config }
+      throw new AxiosError('401', AxiosError.ERR_BAD_REQUEST, config, undefined, response)
+    }
+    try {
+      const error = await generateThreatIntelReport('item-1').catch((e: unknown) => e)
+      expect((error as AxiosError).config?.url).toBe('/auth/refresh')
+      expect(urls).toEqual(['/threat-intel/generate-report', '/auth/refresh'])
+    } finally {
+      api.defaults.adapter = original
+    }
+  })
+})
 
 describe('threat-intel API', () => {
   it('lists stored items by page', async () => {

@@ -25,6 +25,7 @@ import {
   listThreatIntelSkills,
   type GenerateReportResponse,
   type ThreatIntelItem,
+  type ThreatIntelItemPage,
 } from '@/api/threatIntel'
 import { aiErrorFromResponse, aiRequestErrorMessage } from '@/lib/aiErrors'
 import { entityDetailPath } from '@/lib/safeAppPath'
@@ -53,18 +54,45 @@ function safeLink(link: string | null): URL | null {
   }
 }
 
-/**
- * True when the server may have carried on: no response arrived, or a proxy
- * answered for it (no body in either of the API's error shapes).
- */
-function isOutcomeUnknown(err: unknown): boolean {
-  if (!isAxiosError(err)) return false
-  if (!err.response) return true
-  const { status, data } = err.response
-  return [502, 503, 504].includes(status) && !aiErrorFromResponse(err) && !data?.detail
+/** True for the API's own error bodies: `{category}`, `{detail}` or a 422 list. */
+function hasApiErrorBody(err: unknown): boolean {
+  if (aiErrorFromResponse(err)) return true
+  const detail: unknown = isAxiosError(err) ? err.response?.data?.detail : undefined
+  return Array.isArray(detail) ? typeof detail[0]?.msg === 'string' : typeof detail === 'string' && detail !== ''
 }
 
-function generateErrorMessage(err: unknown): string {
+/** The API client got a 401, then could not refresh: the request itself was refused. */
+function isSessionFailure(err: unknown): boolean {
+  return isAxiosError(err) && (err.config?.url?.includes('/auth/refresh') ?? false)
+}
+
+const SESSION_MESSAGE = 'Your session could not be renewed, so this was not started. Sign in and try again.'
+
+/**
+ * Unless the API itself reported the failure, the server may have carried on:
+ * the connection dropped, or a proxy answered instead.
+ */
+function isOutcomeUnknown(err: unknown): boolean {
+  return !isSessionFailure(err) && !hasApiErrorBody(err)
+}
+
+function fetchErrorMessage(err: unknown): string {
+  if (isSessionFailure(err)) return SESSION_MESSAGE
+  if (isOutcomeUnknown(err)) {
+    return 'No clear result came back. The fetch may still be running and adding items. Refresh the list in a few minutes before fetching again.'
+  }
+  return aiRequestErrorMessage(err, "Couldn't fetch threat feeds.")
+}
+
+function generateErrorMessage(err: unknown, title: string): string {
+  if (isOutcomeUnknown(err)) {
+    return `No clear result came back for “${title}”. The report may still be being saved. Check Reports before retrying.`
+  }
+  return `Couldn't generate a report for “${title}”. ${generateFailureReason(err)}`
+}
+
+function generateFailureReason(err: unknown): string {
+  if (isSessionFailure(err)) return SESSION_MESSAGE
   // The shared copy for these two describes the preview flow and a missing key.
   switch (aiErrorFromResponse(err)?.category) {
     case 'sharing_not_approved':
@@ -104,7 +132,8 @@ export function ThreatIntelPanel() {
       changePage(1)
       toast(`Fetched ${data.total_items} feed item${data.total_items === 1 ? '' : 's'}`, 'success')
     },
-    onError: (err) => toast(aiRequestErrorMessage(err, "Couldn't fetch threat feeds."), 'error'),
+    // The toast announces errors; the text on screen is not a live region.
+    onError: (err) => toast(fetchErrorMessage(err), 'error'),
     // Also after a failure: items can be stored before a later step fails.
     onSettled: () => queryClient.invalidateQueries({ queryKey: ITEMS_KEY }),
   })
@@ -118,13 +147,7 @@ export function ThreatIntelPanel() {
       queryClient.invalidateQueries({ queryKey: ['reports'] })
       toast(`Report saved: ${data.title}`, 'success')
     },
-    onError: (err) =>
-      toast(
-        isOutcomeUnknown(err)
-          ? 'The report may still be being saved. Check Reports before retrying.'
-          : `Couldn't generate the report. ${generateErrorMessage(err)}`,
-        'error',
-      ),
+    onError: (err, run) => toast(generateErrorMessage(err, run.title), 'error'),
     // A failed run may still have been billed.
     onSettled: () => invalidateAiSpendQueries(queryClient),
   })
@@ -132,14 +155,19 @@ export function ThreatIntelPanel() {
   // Read from the cache, not `generate`, so a run survives leaving this tab.
   const runs = useMutationState({
     filters: { mutationKey: GENERATE_KEY },
-    select: (mutation) =>
-      mutation.state as RunState,
+    select: (mutation) => mutation.state as RunState,
   })
   const run = runs[runs.length - 1] as RunState | undefined
   const isGenerating = runs.some((r) => r.status === 'pending')
 
   const items = stored.data?.items ?? []
-  const total = stored.data?.total ?? 0
+  // A page that failed to load has no data: keep the pager from the others.
+  const total =
+    stored.data?.total ??
+    queryClient
+      .getQueriesData<ThreatIntelItemPage>({ queryKey: ITEMS_KEY })
+      .reduce((max, [, data]) => Math.max(max, data?.total ?? 0), 0)
+  const pages = Math.max(page, Math.ceil(total / PAGE_SIZE))
   const selected = items.find((item) => item.id === selectedId)
   const blocked = selected !== undefined && !isShareable(selected)
 
@@ -171,14 +199,17 @@ export function ThreatIntelPanel() {
           </p>
         ) : null}
 
-        <Button onClick={() => fetchFeeds.mutate()} disabled={fetchFeeds.isPending}>
-          {fetchFeeds.isPending ? 'Fetching…' : 'Fetch feeds'}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={() => fetchFeeds.mutate()} disabled={fetchFeeds.isPending}>
+            {fetchFeeds.isPending ? 'Fetching…' : 'Fetch feeds'}
+          </Button>
+          <Button variant="outline" onClick={() => stored.refetch()} disabled={stored.isFetching}>
+            Refresh list
+          </Button>
+        </div>
 
         {fetchFeeds.isError && (
-          <p role="alert" className="text-sm text-destructive">
-            {aiRequestErrorMessage(fetchFeeds.error, "Couldn't fetch threat feeds.")}
-          </p>
+          <p className="text-sm text-destructive">{fetchErrorMessage(fetchFeeds.error)}</p>
         )}
 
         {fetchFeeds.data && (
@@ -188,40 +219,37 @@ export function ThreatIntelPanel() {
           </p>
         )}
 
-        {stored.isLoading ? (
-          <LoadingSpinner />
-        ) : stored.isError ? (
+        {stored.isError && (
           <p role="alert" className="text-sm text-destructive">
             {aiRequestErrorMessage(stored.error, "Couldn't load feed items.")}
           </p>
-        ) : total === 0 ? (
-          <p className="text-sm text-muted-foreground">No feed items stored yet. Fetch feeds to add some.</p>
-        ) : (
-          <div className="space-y-3">
-            <Select
-              id="threat-intel-item"
-              label="Feed item"
-              placeholder="Select an item for a deep-dive"
-              value={selected ? selectedId : ''}
-              onChange={(e) => setSelectedId(e.target.value)}
-              options={items.map((item) => ({ value: item.id, label: optionLabel(item) }))}
-            />
-            {total > PAGE_SIZE && (
-              <Pagination
-                page={page}
-                pages={Math.ceil(total / PAGE_SIZE)}
-                total={total}
-                onPageChange={changePage}
-              />
-            )}
-            {selected && <ItemDetails item={selected} />}
-            {blocked && (
-              <p id="threat-intel-blocked" className="text-sm text-destructive">
-                This item can't be sent to an AI provider. Only TLP:CLEAR and TLP:GREEN items can be sent.
-              </p>
-            )}
-          </div>
         )}
+
+        {stored.isLoading && <LoadingSpinner />}
+        {stored.isSuccess && items.length === 0 && (
+          <p className="text-sm text-muted-foreground">
+            {total === 0 ? 'No feed items stored yet. Fetch feeds to add some.' : 'No feed items on this page.'}
+          </p>
+        )}
+        {/* Shown exactly when an item could be selected, also after a failed refetch. */}
+        {items.length > 0 && (
+          <Select
+            id="threat-intel-item"
+            label="Feed item"
+            placeholder="Select an item for a deep-dive"
+            aria-describedby="threat-intel-blocked"
+            value={selected ? selectedId : ''}
+            onChange={(e) => setSelectedId(e.target.value)}
+            options={items.map((item) => ({ value: item.id, label: optionLabel(item) }))}
+          />
+        )}
+        {pages > 1 && <Pagination page={page} pages={pages} total={total} onPageChange={changePage} />}
+        {selected && <ItemDetails item={selected} />}
+        {/* Always mounted: a live region must exist before its text changes. */}
+        <p id="threat-intel-blocked" role="status" className="text-sm text-destructive">
+          {blocked &&
+            "This item can't be sent to an AI provider. Only TLP:CLEAR and TLP:GREEN items can be sent."}
+        </p>
 
         <div className="space-y-2">
           <p id="threat-intel-destination" className="text-sm text-muted-foreground">
@@ -230,7 +258,7 @@ export function ThreatIntelPanel() {
           </p>
           <Button
             variant="outline"
-            aria-describedby={blocked ? 'threat-intel-destination threat-intel-blocked' : 'threat-intel-destination'}
+            aria-describedby="threat-intel-destination"
             disabled={!selected || blocked || isGenerating}
             onClick={handleGenerate}
           >
@@ -289,36 +317,29 @@ function RunStatus({ run }: { run: RunState | undefined }) {
   const linkClass = 'font-medium underline'
   return (
     <>
-      {/* Always present so screen readers announce the change of text. */}
+      {/* Always present so screen readers announce the pending text. Toasts announce the outcome. */}
       <div role="status" className="break-words text-sm">
         {run?.status === 'pending' && (
           <p className="text-muted-foreground">
             Generating a report for “{title}”. This can take several minutes.
           </p>
         )}
-        {run?.status === 'success' && run.data && (
-          <p className="text-success-ink">
-            Report saved:{' '}
-            <Link to={entityDetailPath('/reports', run.data.report_id) ?? '/reports'} className={linkClass}>
-              {run.data.title}
-            </Link>
-          </p>
-        )}
       </div>
+      {run?.status === 'success' && run.data && (
+        <p className="break-words text-sm text-success-ink">
+          Report saved:{' '}
+          <Link to={entityDetailPath('/reports', run.data.report_id) ?? '/reports'} className={linkClass}>
+            {run.data.title}
+          </Link>
+        </p>
+      )}
       {run?.status === 'error' && (
-        <div role="alert" className="break-words text-sm text-destructive">
-          {isOutcomeUnknown(run.error) ? (
-            <p>
-              The connection ended before the result for “{title}” arrived. The report may still be being saved. Check{' '}
-              <Link to="/reports" className={linkClass}>
-                Reports
-              </Link>{' '}
-              before retrying.
-            </p>
-          ) : (
-            <p>
-              Couldn't generate a report for “{title}”. {generateErrorMessage(run.error)}
-            </p>
+        <div className="break-words text-sm text-destructive">
+          <p>{generateErrorMessage(run.error, title)}</p>
+          {isOutcomeUnknown(run.error) && (
+            <Link to="/reports" className={linkClass}>
+              Reports
+            </Link>
           )}
         </div>
       )}

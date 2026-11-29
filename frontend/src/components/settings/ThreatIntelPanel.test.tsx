@@ -2,10 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
-import { AxiosError, type AxiosResponse } from 'axios'
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { ThreatIntelPanel } from './ThreatIntelPanel'
 import * as threatIntelApi from '@/api/threatIntel'
-import type { GenerateReportResponse, ThreatIntelItem } from '@/api/threatIntel'
+import type {
+  FeedFetchResponse,
+  GenerateReportResponse,
+  ThreatIntelItem,
+  ThreatIntelItemPage,
+} from '@/api/threatIntel'
 import { AI_ERROR_MESSAGES } from '@/lib/aiErrors'
 
 vi.mock('@/api/threatIntel', () => ({
@@ -87,12 +92,53 @@ async function select(id = 'item-1') {
   fireEvent.change(await screen.findByLabelText('Feed item'), { target: { value: id } })
 }
 
+const itemSelect = () => screen.getByLabelText('Feed item') as HTMLSelectElement
+
+/** The persistent outcome text of a failed run. */
+const findFailure = () => screen.findByText(/^(Couldn't generate a report|No clear result came back) for/)
+
 async function generateFailure(error: unknown) {
   api.generateThreatIntelReport.mockRejectedValue(error)
   renderPanel()
   await select()
   fireEvent.click(generateButton())
-  return screen.findByRole('alert')
+  return findFailure()
+}
+
+/** Every message of one toast type. */
+const toasts = (type: string) => mockToast.mock.calls.filter((c) => c[1] === type).map((c) => c[0])
+
+/** Text in a live region. Toasts (mocked here) are the only other announcer. */
+const liveText = () =>
+  Array.from(document.querySelectorAll('[role="alert"], [role="status"], [aria-live]'))
+    .map((el) => el.textContent)
+    .join(' ')
+
+/** A failed token refresh: the POST itself was refused with 401. */
+function refreshError(response?: { status: number; data: unknown }) {
+  return new AxiosError(
+    'Request failed',
+    response ? AxiosError.ERR_BAD_RESPONSE : AxiosError.ERR_NETWORK,
+    { url: '/auth/refresh' } as InternalAxiosRequestConfig,
+    undefined,
+    response as AxiosResponse | undefined,
+  )
+}
+
+const FETCHED: FeedFetchResponse = {
+  timestamp: '2026-11-29T10:00:00Z',
+  total_items: 1,
+  summary: { by_source: {}, by_type: {}, by_severity: {} },
+  items: [],
+}
+
+function pagesOf(total: number) {
+  api.listThreatIntelItems.mockImplementation(async (page) => ({
+    items: [item({ id: `item-${page}`, title: `From page ${page}` })],
+    total,
+    page,
+    size: 50,
+  }))
 }
 
 beforeEach(() => {
@@ -154,17 +200,147 @@ describe('stored items', () => {
     stored()
     api.fetchThreatIntelFeeds.mockImplementation(async () => {
       stored(item({ title: 'Newly fetched' }))
-      return {
-        timestamp: '2026-11-29T10:00:00Z',
-        total_items: 1,
-        summary: { by_source: {}, by_type: {}, by_severity: {} },
-        items: [],
-      }
+      return FETCHED
     })
     renderPanel()
     await screen.findByText(/No feed items stored yet/)
     fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
     expect(await screen.findByRole('option', { name: /Newly fetched/ })).toBeTruthy()
+  })
+
+  it('refreshes the list after a failed fetch too', async () => {
+    stored()
+    api.fetchThreatIntelFeeds.mockImplementation(async () => {
+      stored(item({ title: 'Stored before the failure' }))
+      throw httpError(500, { detail: 'Items were stored, but the feed state could not be saved.' })
+    })
+    renderPanel()
+    await screen.findByText(/No feed items stored yet/)
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
+    expect(await screen.findByRole('option', { name: /Stored before the failure/ })).toBeTruthy()
+  })
+
+  it('returns to the first page after a fetch', async () => {
+    pagesOf(51)
+    api.fetchThreatIntelFeeds.mockResolvedValue(FETCHED)
+    renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
+    await screen.findByRole('option', { name: /From page 2/ })
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
+    expect(await screen.findByRole('option', { name: /From page 1/ })).toBeTruthy()
+    expect(screen.getByText(/Page 1 of 2/)).toBeTruthy()
+  })
+
+  it('keeps the current list on screen while the next page loads', async () => {
+    const next = deferred<ThreatIntelItemPage>()
+    api.listThreatIntelItems.mockImplementation(async (page) =>
+      page === 1 ? { items: [item()], total: 51, page, size: 50 } : next.promise,
+    )
+    renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
+    expect(await screen.findByText(/Page 2 of 2/)).toBeTruthy()
+    expect(screen.getByRole('option', { name: /Example advisory/ })).toBeTruthy()
+  })
+
+  it('shortens very long titles in the list only', async () => {
+    stored(item({ title: 'x'.repeat(500) }))
+    renderPanel()
+    await select()
+    expect(screen.getByRole('option', { name: /^x+… \[HIGH\]$/ }).textContent!.length).toBeLessThan(150)
+    expect(screen.getByText('x'.repeat(500))).toBeTruthy()
+  })
+
+  it('keeps the list and pager beside the error when a refetch fails, and can retry', async () => {
+    pagesOf(51)
+    const { client } = renderPanel()
+    await select()
+    api.listThreatIntelItems.mockRejectedValue(httpError(502, '<html>'))
+    await act(() => client.invalidateQueries({ queryKey: ['threat-intel-items'] }))
+    expect((await screen.findByRole('alert')).textContent).toBe("Couldn't load feed items.")
+    // What can be sent is exactly what is shown.
+    expect(itemSelect().value).toBe('item-1')
+    expect(screen.getByText('TLP:CLEAR')).toBeTruthy()
+    expect(generateButton().disabled).toBe(false)
+    expect(screen.getByText(/Page 1 of 2/)).toBeTruthy()
+
+    pagesOf(51)
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh list' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  })
+
+  it('can retry or leave a page that fails to load', async () => {
+    pagesOf(101)
+    renderPanel()
+    await screen.findByRole('option', { name: /From page 1/ })
+    api.listThreatIntelItems.mockRejectedValue(httpError(500, 'x'))
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await screen.findByRole('alert')
+    expect(generateButton().disabled).toBe(true)
+    expect(screen.getByText(/Page 2 of 3/)).toBeTruthy()
+
+    pagesOf(101)
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh list' }))
+    expect(await screen.findByRole('option', { name: /From page 2/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }))
+    expect(await screen.findByRole('option', { name: /From page 1/ })).toBeTruthy()
+  })
+
+  it('can go back when the list shrinks below the current page', async () => {
+    pagesOf(51)
+    const { client } = renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: 'Next' }))
+    await screen.findByRole('option', { name: /From page 2/ })
+    api.listThreatIntelItems.mockResolvedValue({ items: [], total: 50, page: 2, size: 50 })
+    await act(() => client.invalidateQueries({ queryKey: ['threat-intel-items'] }))
+    expect(await screen.findByText('No feed items on this page.')).toBeTruthy()
+    pagesOf(50)
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }))
+    expect(await screen.findByRole('option', { name: /From page 1/ })).toBeTruthy()
+  })
+
+  it('can retry when the first load fails', async () => {
+    api.listThreatIntelItems.mockRejectedValue(httpError(500, 'x'))
+    renderPanel()
+    await screen.findByRole('alert')
+    expect(screen.queryByText(/No feed items stored yet/)).toBeNull()
+    stored(item())
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh list' }))
+    expect(await screen.findByRole('option', { name: /Example advisory/ })).toBeTruthy()
+  })
+
+  it.each([
+    ['gateway timeout', httpError(504, '<html>504</html>')],
+    ['dropped connection', new AxiosError('Network Error', AxiosError.ERR_NETWORK)],
+    ['other proxy error', httpError(524, 'error code: 524')],
+  ])('says a fetch may still be running after a %s', async (_name, error) => {
+    api.fetchThreatIntelFeeds.mockRejectedValue(error)
+    renderPanel()
+    await screen.findByRole('option', { name: /Example advisory/ })
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
+    const text = await screen.findByText(/fetch may still be running/)
+    expect(text.textContent).toMatch(/Refresh the list/)
+    expect(toasts('error')).toEqual([text.textContent])
+
+    stored(item({ title: 'Stored late' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh list' }))
+    expect(await screen.findByRole('option', { name: /Stored late/ })).toBeTruthy()
+  })
+
+  it('says the fetch did not start when the session could not be renewed', async () => {
+    api.fetchThreatIntelFeeds.mockRejectedValue(refreshError())
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
+    const text = await screen.findByText(/session could not be renewed/)
+    expect(text.textContent).toMatch(/not started/)
+    expect(screen.queryByText(/may still be running/)).toBeNull()
+  })
+
+  it('does not repeat a fetch by itself', async () => {
+    api.fetchThreatIntelFeeds.mockRejectedValue(httpError(500, { detail: 'Broken' }))
+    renderPanel()
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
+    await screen.findByText('Broken')
+    expect(api.fetchThreatIntelFeeds).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -174,7 +350,63 @@ describe('stored items', () => {
     api.fetchThreatIntelFeeds.mockRejectedValue(httpError(status, { detail }))
     renderPanel()
     fireEvent.click(screen.getByRole('button', { name: 'Fetch feeds' }))
-    expect((await screen.findByRole('alert')).textContent).toBe(detail)
+    expect(await screen.findByText(detail)).toBeTruthy()
+    expect(toasts('error')).toEqual([detail])
+    expect(liveText()).not.toContain(detail)
+  })
+})
+
+describe('selection', () => {
+  const A = item({ id: 'a', title: 'Item A' })
+  const B = item({ id: 'b', title: 'Item B' })
+
+  it('never moves to another item when the selected one disappears', async () => {
+    stored(A, B)
+    const { client } = renderPanel()
+    await select('b')
+    expect(generateButton().disabled).toBe(false)
+    stored(A)
+    await act(() => client.invalidateQueries({ queryKey: ['threat-intel-items'] }))
+    await waitFor(() => expect(screen.queryByRole('option', { name: /Item B/ })).toBeNull())
+    expect(itemSelect().value).toBe('')
+    expect(generateButton().disabled).toBe(true)
+    fireEvent.click(generateButton())
+    expect(api.generateThreatIntelReport).not.toHaveBeenCalled()
+  })
+
+  it('follows the selected item when the list reorders', async () => {
+    api.generateThreatIntelReport.mockResolvedValue(GENERATED)
+    stored(A, B)
+    const { client } = renderPanel()
+    await select('b')
+    stored(item({ id: 'c', title: 'Item C' }), B, A)
+    await act(() => client.invalidateQueries({ queryKey: ['threat-intel-items'] }))
+    await screen.findByRole('option', { name: /Item C/ })
+    fireEvent.click(generateButton())
+    await screen.findByRole('link', { name: 'Deep dive' })
+    expect(api.generateThreatIntelReport.mock.calls).toEqual([['b']])
+  })
+
+  it('blocks the selected item when a refetch tightens its marking', async () => {
+    stored(A)
+    const { client } = renderPanel()
+    await select('a')
+    stored({ ...A, tlp: 'red' })
+    await act(() => client.invalidateQueries({ queryKey: ['threat-intel-items'] }))
+    await screen.findByText('TLP:RED')
+    expect(generateButton().disabled).toBe(true)
+  })
+
+  it('is dropped on a page change and does not come back with the page', async () => {
+    pagesOf(51)
+    renderPanel()
+    await select('item-1')
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await screen.findByRole('option', { name: /From page 2/ })
+    fireEvent.click(screen.getByRole('button', { name: 'Previous' }))
+    await screen.findByRole('option', { name: /From page 1/ })
+    expect(itemSelect().value).toBe('')
+    expect(generateButton().disabled).toBe(true)
   })
 })
 
@@ -229,6 +461,20 @@ describe('sharing', () => {
     },
   )
 
+  it('exposes the blocked reason on the select and in a live region', async () => {
+    stored(item(), item({ id: 'red', title: 'Restricted', tlp: 'red' }))
+    renderPanel()
+    await select()
+    const id = itemSelect().getAttribute('aria-describedby')!
+    const region = document.getElementById(id)!
+    // Mounted before it has text, so the change is announced.
+    expect(region.getAttribute('role')).toBe('status')
+    expect(region.textContent).toBe('')
+    await select('red')
+    expect(document.getElementById(id)).toBe(region)
+    expect(region.textContent).toMatch(/Only TLP:CLEAR and TLP:GREEN items can be sent/)
+  })
+
   it.each(['clear', 'green'] as const)('enables Generate for tlp %s', async (tlp) => {
     stored(item({ tlp }))
     renderPanel()
@@ -267,6 +513,9 @@ describe('generate', () => {
     expect(api.generateThreatIntelReport.mock.calls).toEqual([['item-1']])
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['reports'] })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['ai-usage'] })
+    expect(toasts('success')).toEqual(['Report saved: Deep dive'])
+    expect(liveText()).not.toContain('Deep dive')
   })
 
   it('sends once for a double click in the same tick', async () => {
@@ -322,23 +571,80 @@ describe('generate', () => {
     await select()
     act(() => onlineManager.setOnline(false))
     fireEvent.click(generateButton())
-    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(await findFailure()).toBeTruthy()
     expect(api.generateThreatIntelReport).toHaveBeenCalledTimes(1)
   })
 })
 
 describe('generate errors', () => {
+  it('shows only the latest run', async () => {
+    const failure = await generateFailure(httpError(404, { detail: 'Feed item not found' }))
+    expect(failure.textContent).toContain('Feed item not found')
+    api.generateThreatIntelReport.mockResolvedValue(GENERATED)
+    fireEvent.click(generateButton())
+    expect(await screen.findByRole('link', { name: 'Deep dive' })).toBeTruthy()
+    expect(screen.queryByText(/Feed item not found/)).toBeNull()
+  })
+
+  it('refreshes AI usage after a failure, which may have been billed', async () => {
+    api.generateThreatIntelReport.mockRejectedValue(httpError(502, { detail: 'No text' }))
+    const { client } = renderPanel()
+    const invalidate = vi.spyOn(client, 'invalidateQueries')
+    await select()
+    fireEvent.click(generateButton())
+    await findFailure()
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['ai-usage'] })
+  })
+
+  it.each([
+    ['a known error', httpError(404, { detail: 'Feed item not found' })],
+    ['an unknown outcome', httpError(504, '<html>')],
+  ])('announces %s once, also after the panel is reopened', async (_name, error) => {
+    api.generateThreatIntelReport.mockRejectedValue(error)
+    const { client, unmount } = renderPanel()
+    await select()
+    fireEvent.click(generateButton())
+    const text = (await findFailure()).textContent!
+    expect(toasts('error')).toHaveLength(1)
+    expect(text).toContain(toasts('error')[0])
+    expect(liveText()).not.toContain('Example advisory')
+
+    unmount()
+    renderPanel(client)
+    expect(await findFailure()).toBeTruthy()
+    expect(toasts('error')).toHaveLength(1)
+    expect(liveText()).not.toContain('Example advisory')
+  })
+
+  it.each([
+    ['a dropped refresh', refreshError()],
+    ['a proxy error on refresh', refreshError({ status: 503, data: '<html>' })],
+    ['a refused refresh', refreshError({ status: 401, data: { detail: 'Invalid refresh token' } })],
+  ])('says generation did not start after %s', async (_name, error) => {
+    const failure = await generateFailure(error)
+    expect(failure.textContent).toMatch(/session could not be renewed, so this was not started/)
+    expect(failure.textContent).not.toMatch(/may still be being saved/)
+  })
+
   it.each([
     ['client timeout', new AxiosError('timeout of 600000ms exceeded', AxiosError.ECONNABORTED)],
     ['client timeout (ETIMEDOUT)', new AxiosError('timeout', AxiosError.ETIMEDOUT)],
     ['dropped connection', new AxiosError('Network Error', AxiosError.ERR_NETWORK)],
     ['proxy timeout', httpError(504, '<html>504 Gateway Time-out</html>')],
     ['proxy losing the backend', httpError(502, '<html>502 Bad Gateway</html>')],
+    ['unavailable backend', httpError(503, '<html>503 Service Unavailable</html>')],
+    ['proxy 520', httpError(520, 'error code: 520')],
+    ['proxy 522', httpError(522, 'error code: 522')],
+    ['proxy 524', httpError(524, 'error code: 524')],
+    ['proxy 408', httpError(408, '')],
+    ['plain 500', httpError(500, 'Internal Server Error')],
+    ['JSON that is not an API error', httpError(500, { detail: { x: 1 }, message: 'y' })],
+    ['a non-HTTP failure', new Error('boom')],
   ])('warns that the report may still be being saved: %s', async (_name, error) => {
-    const alert = await generateFailure(error)
-    expect(alert.textContent).toMatch(/may still be being saved/)
-    expect(alert.textContent).toMatch(/Check Reports before retrying/)
-    expect(alert.textContent).not.toMatch(/html/i)
+    const failure = await generateFailure(error)
+    expect(failure.textContent).toMatch(/may still be being saved/)
+    expect(failure.textContent).toMatch(/Check Reports before retrying/)
+    expect(failure.textContent).not.toMatch(/html|error code|Internal/i)
     expect(screen.getByRole('link', { name: 'Reports' }).getAttribute('href')).toBe('/reports')
   })
 
@@ -351,10 +657,11 @@ describe('generate errors', () => {
     ['a missing item', 404, 'Feed item not found'],
     ['a failed audit write', 503, 'Audit log unavailable'],
     ['a forbidden user', 403, 'Admin access required'],
+    ['a validation error', 422, [{ msg: 'Input should be a valid UUID' }]],
   ])('shows the {detail} body for %s', async (_name, status, detail) => {
-    const alert = await generateFailure(httpError(status, { detail }))
-    expect(alert.textContent).toContain(detail)
-    expect(alert.textContent).not.toMatch(/may still be being saved/)
+    const failure = await generateFailure(httpError(status, { detail }))
+    expect(failure.textContent).toContain(typeof detail === 'string' ? detail : detail[0].msg)
+    expect(failure.textContent).not.toMatch(/may still be being saved/)
   })
 
   it.each([
@@ -363,27 +670,27 @@ describe('generate errors', () => {
     ['concurrency_limit', 429],
     ['timeout', 502],
   ] as const)('shows readable text for the {category, message} body %s', async (category, status) => {
-    const alert = await generateFailure(httpError(status, { category, message: 'raw' }))
-    expect(alert.textContent).toContain(AI_ERROR_MESSAGES[category])
-    expect(alert.textContent).not.toMatch(/may still be being saved/)
+    const failure = await generateFailure(httpError(status, { category, message: 'raw' }))
+    expect(failure.textContent).toContain(AI_ERROR_MESSAGES[category])
+    expect(failure.textContent).not.toMatch(/may still be being saved/)
   })
 
   it('explains a changed item without mentioning a preview', async () => {
-    const alert = await generateFailure(
+    const failure = await generateFailure(
       httpError(403, { category: 'sharing_not_approved', message: 'raw' }),
     )
-    expect(alert.textContent).toMatch(/feed item changed/i)
-    expect(alert.textContent).not.toMatch(/preview/i)
+    expect(failure.textContent).toMatch(/feed item changed/i)
+    expect(failure.textContent).not.toMatch(/preview/i)
   })
 
   it('points to the model settings when a model is not configured', async () => {
-    const alert = await generateFailure(httpError(409, { category: 'not_configured', message: 'raw' }))
-    expect(alert.textContent).toMatch(/research model and a writer model/i)
+    const failure = await generateFailure(httpError(409, { category: 'not_configured', message: 'raw' }))
+    expect(failure.textContent).toMatch(/research model and a writer model/i)
   })
 
   it('names the item that failed and allows a retry', async () => {
-    const alert = await generateFailure(httpError(404, { detail: 'Feed item not found' }))
-    expect(alert.textContent).toContain('“Example advisory”')
+    const failure = await generateFailure(httpError(404, { detail: 'Feed item not found' }))
+    expect(failure.textContent).toContain('“Example advisory”')
     expect(generateButton().disabled).toBe(false)
   })
 })
