@@ -7,9 +7,11 @@ adapter; nothing leaves the process.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -28,6 +30,7 @@ from cti.services.ai.base import (
     INFERENCE_PROMPT,
     AdapterUsage,
     AiAdapterError,
+    make_ai_error,
 )
 from cti.services.ai.outbound_types import ApprovedOutbound, OutboundRef
 from cti.services.audit import Actor
@@ -651,6 +654,100 @@ async def test_truncated_completion_is_succeeded_and_billable(
     row = (await records(db_session))[0]
     assert row.status == "succeeded"
     assert row.billable == "yes"
+
+
+def test_stale_bound_exceeds_the_longest_dispatch() -> None:
+    longest = max(gateway._dispatch_timeout(action) for action in AiAction)
+    assert longest == COMPLETION_TIMEOUT_SECONDS
+    # Leave room for settling the record after the dispatch was interrupted.
+    assert longest + gateway.DISPATCH_GRACE_SECONDS + 30 < (
+        gateway.STALE_RESERVATION_AFTER.total_seconds()
+    )
+
+
+@pytest.mark.parametrize("action", list(AiAction))
+async def test_dispatch_is_bounded_by_wall_clock(
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: AiAction,
+) -> None:
+    """A response dripping in satisfies every per-operation timeout."""
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "DISPATCH_GRACE_SECONDS", 0.1)
+    limited = (
+        "REQUEST_TIMEOUT_SECONDS"
+        if action is AiAction.INFERENCE_TEST
+        else "COMPLETION_TIMEOUT_SECONDS"
+    )
+    monkeypatch.setattr(gateway, limited, 0.1)
+
+    class Drip(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            for _ in range(400):
+                await asyncio.sleep(0.02)
+                yield b" "
+
+    httpx_mock.add_response(url=CHAT_URL, stream=Drip())
+    approved = (
+        None
+        if action is AiAction.INFERENCE_TEST
+        else ApprovedOutbound(
+            AiProvider.OPENAI,
+            "gpt-test",
+            hashlib.sha256(INFERENCE_PROMPT.encode()).hexdigest(),
+            INFERENCE_PROMPT,
+            (),
+        )
+    )
+    started = perf_counter()
+    outcome = await run(action=action, approved=approved)
+    assert perf_counter() - started < 4
+
+    assert not outcome.ok
+    assert outcome.error is not None
+    assert outcome.error.category == AiErrorCategory.TIMEOUT
+    (row,) = await records(db_session)
+    assert outcome.record_id == row.id
+    assert (row.status, row.billable, row.error_category) == ("failed", "unknown", "timeout")
+
+
+async def test_adapter_timeout_fires_before_the_wall_clock(
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the adapter knows a connect timeout sent nothing, so is not billable."""
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "REQUEST_TIMEOUT_SECONDS", 0.1)
+
+    class ConnectTimeout:
+        async def inference_test(self, *args: Any, **kwargs: Any) -> AdapterUsage:
+            await asyncio.sleep(0.15)
+            raise AiAdapterError(make_ai_error(AiErrorCategory.TIMEOUT), sent=False)
+
+    outcome = await run(adapter=cast("Any", ConnectTimeout()))
+    assert not outcome.ok
+    (row,) = await records(db_session)
+    assert (row.billable, row.error_category) == ("no", "timeout")
+
+
+async def test_caller_cancellation_is_cancelled_not_timed_out(
+    db_session: AsyncSession, configured: None, clock: list[datetime]
+) -> None:
+    await set_price(db_session)
+    adapter = BlockingAdapter()
+    task = asyncio.create_task(run(adapter=cast("Any", adapter)))
+    await adapter.entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.gather(*gateway._pending)
+    (row,) = await records(db_session)
+    assert (row.status, row.billable, row.error_category) == ("cancelled", "unknown", None)
 
 
 # ── pre-dispatch failures release the reservation ──────────────────────────

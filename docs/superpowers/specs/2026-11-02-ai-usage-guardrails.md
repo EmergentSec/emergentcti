@@ -96,7 +96,11 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    `usage` object (Anthropic `input_tokens`/`output_tokens`; OpenAI, xAI and OpenRouter
    `prompt_tokens`/`completion_tokens`). Invalid or missing values give None. The adapter sets
    `truncated` from the provider's stop signal. A truncated completion remains succeeded and
-   billable; the caller decides whether to use its text.
+   billable; the caller decides whether to use its text. `truncated = False` does not mean
+   complete: content filters, refusals and unknown stop signals are not reported by it.
+   The gateway bounds each dispatch by wall clock at the action's timeout plus a 5 second grace
+   (so the adapter's own timeout, which knows whether anything was sent, fires first). Exceeding
+   it settles as failed / `timeout` / billable unknown; caller cancellation stays `cancelled`.
 4. **Reconcile** in a new transaction: set status, billable, tokens, cost_usd (only when both
    token counts are known and the model is priced), latency and completed_at. On
    `asyncio.CancelledError`, reconcile as `cancelled`/`unknown` in a shielded task, then re-raise.
@@ -190,9 +194,10 @@ enforced building block plus a preview endpoint.
 ## T3: frontend (Settings → AI, admin)
 
 - **Usage panel**: a month picker plus a period line ("November 2026, UTC calendar month. In
-  scope: connection inference tests."). It shows totals, budget bar (committed vs budget, or "No
-  budget set"), a by-provider/model table, a by-day table, and recent records. Null renders as
-  "Unknown", never 0. Mark costs "est.", and tokens "provider-reported" or "Unknown".
+  scope: …", listing the API's `actions_in_scope`: connection inference tests, threat research
+  and report writing). It shows totals, budget bar (committed vs budget, or "No budget set"), a
+  by-provider/model table, a by-day table, and recent records. Null renders as "Unknown", never 0.
+  Mark costs "est.", and tokens "provider-reported" or "Unknown".
   Show "N requests with unknown cost" whenever that count is above 0.
 - **Guardrails form**: budget (blank means none), max output tokens, concurrency, requests/min,
   and the unpriced-model policy as a block/permit radio with an explanation. A persistent
