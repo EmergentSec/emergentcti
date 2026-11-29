@@ -909,6 +909,14 @@ def test_one_msrc_lookup_is_capped_well_below_the_budget() -> None:
     )
 
 
+def test_one_msrc_lookup_never_outlasts_the_budget(tmp_path: Path, httpx_mock: HTTPXMock) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 1)
+    msrc.hung = set(msrc.numbers)
+    started = time.monotonic()
+    assert msrc.run(budget=0.1, timeout=STALL_SECONDS * 2) == []
+    assert time.monotonic() - started < PROMPT_SECONDS
+
+
 def test_the_same_msrc_items_do_not_starve_the_budget(
     tmp_path: Path, httpx_mock: HTTPXMock
 ) -> None:
@@ -945,6 +953,21 @@ def test_unusable_msrc_attempts_are_ignored(
 ) -> None:
     msrc = Msrc(tmp_path, httpx_mock, 2)
     (tmp_path / "state.json").write_text(json.dumps({"seen_items": {}, "msrc_attempts": attempts}))
+    assert msrc.run() == msrc.numbers
+
+
+def test_unusable_attempt_time_on_a_pending_item_is_ignored(
+    tmp_path: Path, httpx_mock: HTTPXMock
+) -> None:
+    msrc = Msrc(tmp_path, httpx_mock, 2)
+    msrc.hung = set(msrc.numbers)
+    assert msrc.run() == []
+    path = tmp_path / "state.json"
+    state = json.loads(path.read_text())
+    assert len(state["msrc_attempts"]) == 2
+    state["msrc_attempts"][next(iter(state["msrc_attempts"]))] = "yesterday"
+    path.write_text(json.dumps(state))
+    msrc.hung.clear()
     assert msrc.run() == msrc.numbers
 
 
