@@ -55,6 +55,11 @@ export const GENERATE_REPORT_TIMEOUT_MS = 600_000
 
 const BASE = '/threat-intel'
 
+/** A 200 need not come from the API. Rejecting with a plain error leaves the outcome unknown. */
+function assertShape(ok: boolean): void {
+  if (!ok) throw new Error('Unexpected response from the server.')
+}
+
 export async function listThreatIntelSkills(): Promise<ThreatIntelSkill[]> {
   const { data } = await api.get<ThreatIntelSkill[]>(`${BASE}/skills`)
   return data
@@ -62,11 +67,17 @@ export async function listThreatIntelSkills(): Promise<ThreatIntelSkill[]> {
 
 export async function listThreatIntelItems(page: number, size: number): Promise<ThreatIntelItemPage> {
   const { data } = await api.get<ThreatIntelItemPage>(`${BASE}/items`, { params: { page, size } })
+  assertShape(
+    typeof data?.total === 'number' &&
+      Array.isArray(data.items) &&
+      data.items.every((item) => typeof item?.id === 'string' && typeof item.title === 'string'),
+  )
   return data
 }
 
 export async function fetchThreatIntelFeeds(): Promise<FeedFetchResponse> {
   const { data } = await api.post<FeedFetchResponse>(`${BASE}/fetch`)
+  assertShape(typeof data?.total_items === 'number')
   return data
 }
 
@@ -76,6 +87,10 @@ export async function generateThreatIntelReport(itemId: string): Promise<Generat
     `${BASE}/generate-report`,
     { item_id: itemId },
     { timeout: GENERATE_REPORT_TIMEOUT_MS },
+  )
+  // The id becomes a link: no dots or path characters.
+  assertShape(
+    typeof data?.report_id === 'string' && /^[\w-]+$/.test(data.report_id) && typeof data.title === 'string',
   )
   return data
 }

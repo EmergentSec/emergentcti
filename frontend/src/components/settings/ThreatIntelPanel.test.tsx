@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { ThreatIntelPanel } from './ThreatIntelPanel'
+import client from '@/api/client'
 import * as threatIntelApi from '@/api/threatIntel'
 import type {
   FeedFetchResponse,
@@ -692,5 +693,70 @@ describe('generate errors', () => {
     const failure = await generateFailure(httpError(404, { detail: 'Feed item not found' }))
     expect(failure.textContent).toContain('“Example advisory”')
     expect(generateButton().disabled).toBe(false)
+  })
+})
+
+/** Runs the real API functions against a stubbed HTTP client. */
+describe('a 200 response that is not what the API sends', () => {
+  let actual: typeof threatIntelApi
+
+  beforeEach(async () => {
+    actual = await vi.importActual<typeof threatIntelApi>('@/api/threatIntel')
+  })
+
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each<[string, unknown]>([
+    ['HTML', '<!doctype html>'],
+    ['an empty body', ''],
+    ['null', null],
+    ['an empty object', {}],
+    ['a missing report id', { item_id: 'item-1', title: 'Deep dive' }],
+    ['a numeric report id', { ...GENERATED, report_id: 7 }],
+    ['an empty report id', { ...GENERATED, report_id: '' }],
+    ['a relative report id', { ...GENERATED, report_id: '..' }],
+    ['a report id with a path', { ...GENERATED, report_id: 'rep-1/../x' }],
+    ['a title that is not text', { ...GENERATED, title: {} }],
+    ['a missing title', { report_id: 'rep-1', item_id: 'item-1' }],
+  ])('leaves the outcome of generate unknown for %s', async (_name, data) => {
+    vi.spyOn(client, 'post').mockResolvedValue({ data })
+    api.generateThreatIntelReport.mockImplementation(actual.generateThreatIntelReport)
+    renderPanel()
+    await select()
+    fireEvent.click(generateButton())
+    expect((await findFailure()).textContent).toMatch(/may still be being saved\. Check Reports before retrying/)
+    expect(screen.getAllByRole('link', { name: /report|deep dive/i }).map((a) => a.getAttribute('href'))).toEqual([
+      '/reports',
+    ])
+    expect(toasts('success')).toEqual([])
+  })
+
+  it.each<[string, unknown]>([
+    ['HTML', '<!doctype html>'],
+    ['null', null],
+    ['a total that is not a number', { ...FETCHED, total_items: {} }],
+  ])('leaves the outcome of a fetch unknown for %s', async (_name, data) => {
+    vi.spyOn(client, 'post').mockResolvedValue({ data })
+    api.fetchThreatIntelFeeds.mockImplementation(actual.fetchThreatIntelFeeds)
+    renderPanel()
+    fireEvent.click(await screen.findByRole('button', { name: 'Fetch feeds' }))
+    expect(await screen.findByText(/The fetch may still be running/)).toBeTruthy()
+    expect(toasts('success')).toEqual([])
+  })
+
+  it.each<[string, unknown]>([
+    ['HTML', '<!doctype html>'],
+    ['null', null],
+    ['items that are not a list', { items: {}, total: 1, page: 1, size: 50 }],
+    ['a null item', { items: [null], total: 1, page: 1, size: 50 }],
+    ['an item without a title', { items: [{ ...item(), title: null }], total: 1, page: 1, size: 50 }],
+    ['an item without an id', { items: [{ ...item(), id: null }], total: 1, page: 1, size: 50 }],
+    ['a total that is not a number', { items: [item()], total: {}, page: 1, size: 50 }],
+  ])('shows a load error for items given %s', async (_name, data) => {
+    vi.spyOn(client, 'get').mockResolvedValue({ data })
+    api.listThreatIntelItems.mockImplementation(actual.listThreatIntelItems)
+    renderPanel()
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Couldn't load feed items/)
+    expect(screen.queryByLabelText('Feed item')).toBeNull()
   })
 })

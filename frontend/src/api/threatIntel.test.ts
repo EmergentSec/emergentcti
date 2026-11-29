@@ -54,7 +54,7 @@ describe('threat-intel API', () => {
   })
 
   it('keeps the long timeout off the other calls', async () => {
-    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: {} })
+    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { total_items: 0 } })
     await fetchThreatIntelFeeds()
     expect(post).toHaveBeenCalledWith('/threat-intel/fetch')
     expect(api.defaults.timeout ?? 0).toBe(0)
