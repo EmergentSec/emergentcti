@@ -4,15 +4,24 @@ Security Feed Aggregator
 Monitors threat intel feeds, CVEs, and vendor advisories
 """
 
+import asyncio
 import hashlib
+import io
 import json
 import logging
+import math
 import os
-import tempfile
+import re
+import shutil
 import time
+import uuid
+from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import suppress
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any
 from urllib.parse import urljoin
 
@@ -24,10 +33,75 @@ class FeedAggregatorError(Exception):
     """Configuration or I/O failure in the feed aggregator."""
 
 
+def _finite_number(value: Any) -> int | float | None:
+    """``value`` when it is a usable number (JSON allows NaN and Infinity), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value
+
+
+@lru_cache(maxsize=8)
+def _secret_pattern(secret: str) -> re.Pattern[str]:
+    """Match ``secret`` with any of its characters percent-encoded (or ``+`` for a space)."""
+    parts = []
+    for char in secret:
+        encoded = "".join(f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass"))
+        options = [re.escape(char), f"(?i:{encoded})"]
+        if char == " ":
+            options.append(r"\+")
+        parts.append(f"(?:{'|'.join(options)})")
+    return re.compile("".join(parts))
+
+
+class _RedactSecretsFilter(logging.Filter):
+    """Remove registered secrets from HTTP client log records.
+
+    httpx logs every request URL at INFO (httpcore logs response headers at
+    DEBUG), and a redirect or a configured feed URL can carry the NVD key.
+    """
+
+    #: Filters do not apply to child loggers, so the emitting ones are named.
+    LOGGERS = ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.proxy")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._patterns: dict[str, re.Pattern[str]] = {}
+        self._lock = Lock()
+
+    def add(self, secret: str) -> None:
+        with self._lock:
+            self._patterns.setdefault(secret, _secret_pattern(secret))
+        for name in self.LOGGERS:
+            logging.getLogger(name).addFilter(self)  # A no-op when already attached.
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        with self._lock:
+            patterns = tuple(self._patterns.values())
+        redacted = message
+        for pattern in patterns:
+            redacted = pattern.sub("[REDACTED]", redacted)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
+
+
+_HTTP_LOG_FILTER = _RedactSecretsFilter()
+
+
 class FeedAggregator:
     MAX_RESPONSE_BYTES = 8 * 1024 * 1024
     MAX_REDIRECTS = 3
+    #: Wall-clock limit for one fetch: every redirect hop plus the whole body.
     FETCH_TIMEOUT_SECONDS = 30.0
+    #: How long past that limit a fetch stuck in a call asyncio cannot interrupt
+    #: (a DNS lookup) is waited for before it is abandoned.
+    FETCH_ABANDON_GRACE_SECONDS = 1.0
+    #: Wall-clock limit shared by all per-CVE MSRC lookups of one run.
+    MSRC_LOOKUP_BUDGET_SECONDS = 30.0
+    #: Deeper nesting in an item (its ``raw`` provider data) is cut off.
+    MAX_ITEM_DEPTH = 32
 
     def __init__(self, config_path: str = "config.json"):
         """Initialize the feed aggregator with configuration"""
@@ -62,50 +136,157 @@ class FeedAggregator:
         level = getattr(logging, str(self.config.get("log_level", "INFO")).upper(), None)
         if isinstance(level, int):
             self.logger.setLevel(level)
+        nvd = self.config.get("nvd", {})
+        key = nvd.get("api_key") if isinstance(nvd, dict) else None
+        if isinstance(key, str) and key:
+            _HTTP_LOG_FILTER.add(key)
 
     def _load_state(self) -> dict[str, Any]:
         """Load previous state to track seen items"""
         if self.state_file.exists():
             try:
-                with open(self.state_file) as f:
-                    return json.load(f)
-            except json.JSONDecodeError:
-                self.logger.warning("Corrupted state file, starting fresh")
-                return {"seen_items": {}, "last_run": None}
+                with open(self.state_file, encoding="utf-8") as f:
+                    state = json.load(f)
+                if isinstance(state, dict) and isinstance(state.get("seen_items"), dict):
+                    return state
+            except (ValueError, RecursionError):  # Bad JSON, bad UTF-8, absurd nesting.
+                pass
+            # An unreadable file (OSError) propagates: it may still be intact.
+            self.logger.warning("Corrupted state file, starting fresh")
         return {"seen_items": {}, "last_run": None}
 
     def _save_state(self):
-        """Save current state"""
+        """Save current state atomically, keeping an existing file's mode."""
         self.state["last_run"] = datetime.now().isoformat()
-        temporary_path = None
+        temporary_path = self.state_file.with_name(
+            f".{self.state_file.name}.{uuid.uuid4().hex}.tmp"
+        )
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                dir=self.state_file.parent,
-                prefix=f".{self.state_file.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as file:
-                temporary_path = Path(file.name)
+            with open(temporary_path, "x", encoding="utf-8") as file:
                 json.dump(self.state, file, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
+            with suppress(FileNotFoundError):
+                shutil.copymode(self.state_file, temporary_path)
             os.replace(temporary_path, self.state_file)
         finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+            temporary_path.unlink(missing_ok=True)
 
     def _redact(self, value: str) -> str:
         nvd = self.config.get("nvd", {})
         key = nvd.get("api_key") if isinstance(nvd, dict) else None
-        return value.replace(key, "[REDACTED]") if isinstance(key, str) and key else value
+        if not isinstance(key, str) or not key:
+            return value
+        return _secret_pattern(key).sub("[REDACTED]", value)
 
-    def _redact_data(self, value: Any) -> Any:
+    def _redact_data(self, value: Any, depth: int = 0) -> Any:
         if isinstance(value, str):
             return self._redact(value)
+        if not isinstance(value, (dict, list, tuple)):
+            return value
+        if depth >= self.MAX_ITEM_DEPTH:
+            return "[TRUNCATED]"
         if isinstance(value, dict):
-            return {self._redact(str(key)): self._redact_data(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [self._redact_data(item) for item in value]
-        return value
+            return {
+                self._redact(str(key)): self._redact_data(item, depth + 1)
+                for key, item in value.items()
+            }
+        return [self._redact_data(item, depth + 1) for item in value]
+
+    def _log_fetch_error(self, source: str, exc: Exception) -> None:
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        self.logger.error(
+            "Error fetching %s: %s%s",
+            self._redact(source),
+            type(exc).__name__,
+            f" HTTP {status}" if status is not None else "",
+        )
+
+    async def _fetch_response_async(
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float,
+    ) -> tuple[bytes, str | None]:
+        """Bound the entire redirect chain and raw transfer by one deadline."""
+        current = url
+        request_headers = {**(headers or {}), "Accept-Encoding": "identity"}
+        async with asyncio.timeout(timeout):
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                for redirect_count in range(self.MAX_REDIRECTS + 1):
+                    target = httpx.URL(current)
+                    if target.scheme not in {"http", "https"} or not target.host:
+                        raise ValueError("Feed URL must use HTTP or HTTPS")
+                    async with client.stream(
+                        "GET", current, params=params, headers=request_headers
+                    ) as response:
+                        if response.status_code in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("location")
+                            if not location or redirect_count >= self.MAX_REDIRECTS:
+                                raise ValueError("Feed redirect limit reached")
+                            next_url = urljoin(str(response.url), location)
+                            next_target = httpx.URL(next_url)
+                            if (next_target.scheme, next_target.host, next_target.port) != (
+                                target.scheme,
+                                target.host,
+                                target.port,
+                            ):
+                                request_headers = {"Accept-Encoding": "identity"}
+                            current = next_url
+                            params = None
+                            continue
+                        response.raise_for_status()
+                        # Decoding could expand past the size cap before it is checked.
+                        encoding = response.headers.get("content-encoding", "").strip().lower()
+                        if encoding not in {"", "identity"}:
+                            raise ValueError("Encoded feed response is not supported")
+                        length = response.headers.get("content-length")
+                        if (
+                            length is not None
+                            and length.isdecimal()
+                            and int(length) > self.MAX_RESPONSE_BYTES
+                        ):
+                            raise ValueError("Feed response exceeds size limit")
+                        content = bytearray()
+                        async for chunk in response.aiter_raw():
+                            content.extend(chunk)
+                            if len(content) > self.MAX_RESPONSE_BYTES:
+                                raise ValueError("Feed response exceeds size limit")
+                        return bytes(content), response.headers.get("content-type")
+        raise ValueError("Feed redirect limit reached")
+
+    def _fetch_response(
+        self,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[bytes, str | None]:
+        """Fetch from a synchronous caller, returning or raising within a bound.
+
+        ``asyncio.timeout`` interrupts every network wait, but not a DNS lookup:
+        that runs in a thread which closing the event loop waits for. So the loop
+        runs in its own daemon thread, which is abandoned if it overstays. This
+        also works when the calling thread already runs an event loop.
+        """
+        limit = self.FETCH_TIMEOUT_SECONDS if timeout is None else timeout
+        result: Future[tuple[bytes, str | None]] = Future()
+
+        def fetch() -> None:
+            try:
+                value = asyncio.run(
+                    self._fetch_response_async(url, params=params, headers=headers, timeout=limit)
+                )
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(value)
+
+        Thread(target=fetch, name="feed-fetch", daemon=True).start()
+        return result.result(timeout=limit + self.FETCH_ABANDON_GRACE_SECONDS)
 
     def _fetch_bytes(
         self,
@@ -113,53 +294,24 @@ class FeedAggregator:
         *,
         params: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> bytes:
-        """Fetch a bounded response without letting HTTP clients follow redirects implicitly."""
-        current = url
-        request_headers = headers
-        with httpx.Client(timeout=self.FETCH_TIMEOUT_SECONDS, follow_redirects=False) as client:
-            for redirect_count in range(self.MAX_REDIRECTS + 1):
-                target = httpx.URL(current)
-                if target.scheme not in {"http", "https"} or not target.host:
-                    raise ValueError("Feed URL must use HTTP or HTTPS")
-                with client.stream(
-                    "GET", current, params=params, headers=request_headers
-                ) as response:
-                    if response.status_code in {301, 302, 303, 307, 308}:
-                        location = response.headers.get("location")
-                        if not location or redirect_count >= self.MAX_REDIRECTS:
-                            raise ValueError("Feed redirect limit reached")
-                        next_url = urljoin(str(response.url), location)
-                        next_target = httpx.URL(next_url)
-                        if (next_target.scheme, next_target.host, next_target.port) != (
-                            target.scheme,
-                            target.host,
-                            target.port,
-                        ):
-                            request_headers = None
-                        current = next_url
-                        params = None
-                        continue
-                    response.raise_for_status()
-                    length = response.headers.get("content-length")
-                    if (
-                        length is not None
-                        and length.isdecimal()
-                        and int(length) > self.MAX_RESPONSE_BYTES
-                    ):
-                        raise ValueError("Feed response exceeds size limit")
-                    content = bytearray()
-                    for chunk in response.iter_bytes():
-                        content.extend(chunk)
-                        if len(content) > self.MAX_RESPONSE_BYTES:
-                            raise ValueError("Feed response exceeds size limit")
-                    return bytes(content)
-        raise ValueError("Feed redirect limit reached")
+        return self._fetch_response(url, params=params, headers=headers, timeout=timeout)[0]
+
+    def _parse_feed(self, url: str) -> Any:
+        """Fetch and parse a feed.
+
+        feedparser treats ``bytes`` as a path to open, so the body is always
+        wrapped in a stream. Only the content type is passed on, for its charset.
+        """
+        body, content_type = self._fetch_response(url)
+        response_headers = {"content-type": content_type} if content_type else {}
+        return feedparser.parse(io.BytesIO(body), response_headers=response_headers)
 
     def _generate_item_id(self, item: dict[str, Any]) -> str:
         """Generate unique ID for an item"""
         content = f"{item.get('title', '')}{item.get('link', '')}{item.get('published', '')}"
-        return hashlib.md5(content.encode()).hexdigest()
+        return hashlib.md5(content.encode(errors="replace")).hexdigest()
 
     def _is_new_item(self, item_id: str) -> bool:
         """Check if item has been seen before"""
@@ -208,32 +360,64 @@ class FeedAggregator:
                 url = feed_config["url"]
                 source = feed_config.get("name", url)
                 self.logger.info("Fetching feed: %s", self._redact(str(source)))
-                feed = feedparser.parse(self._fetch_bytes(url))
+                feed = self._parse_feed(url)
 
-                for entry in feed.entries:
-                    item = {
-                        "source": source,
-                        "type": "feed",
-                        "title": entry.get("title", ""),
-                        "link": entry.get("link", ""),
-                        "description": entry.get("summary", ""),
-                        "published": entry.get("published", entry.get("updated", "")),
-                        "raw": entry,
-                    }
-
-                    item_id = self._generate_item_id(item)
-
-                    if self._is_new_item(item_id) and self._matches_filters(item):
-                        items.append(item)
-                        self._mark_seen(item_id)
+                items.extend(self._new_entry_items(feed, source, "feed"))
 
                 self.logger.info(
                     "Found %s new items from %s", len(items), self._redact(str(source))
                 )
 
             except Exception as exc:
-                self.logger.error("Error fetching feed: %s", type(exc).__name__)
+                source = (
+                    str(feed_config.get("name", feed_config.get("url", "unknown")))
+                    if isinstance(feed_config, dict)
+                    else "unknown"
+                )
+                self._log_fetch_error(source, exc)
 
+        return items
+
+    def _new_entry_items(
+        self,
+        feed: Any,
+        source: str,
+        item_type: str,
+        *,
+        enrich: Callable[[dict[str, Any], Any], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build items for unseen entries, skipping malformed ones.
+
+        ``enrich`` may do network lookups, so it runs for unseen entries only.
+        """
+        items = []
+        for entry in feed.entries:
+            try:
+                # The fallback is part of the item ID, so it stays limited to RSS feeds.
+                fallback = entry.get("updated", "") if item_type == "feed" else ""
+                item = {
+                    "source": source,
+                    "type": item_type,
+                    "title": entry.get("title", ""),
+                    "link": entry.get("link", ""),
+                    "description": entry.get("summary", ""),
+                    "published": entry.get("published", fallback),
+                    "raw": entry,
+                }
+                item_id = self._generate_item_id(item)
+                if not self._is_new_item(item_id):
+                    continue
+                if enrich is not None:
+                    enrich(item, entry)
+                if self._matches_filters(item):
+                    items.append(item)
+                    self._mark_seen(item_id)
+            except Exception as exc:
+                self.logger.warning(
+                    "Skipping malformed item from %s: %s",
+                    self._redact(str(source)),
+                    type(exc).__name__,
+                )
         return items
 
     def fetch_nvd_cves(self) -> list[dict[str, Any]]:
@@ -270,50 +454,14 @@ class FeedAggregator:
             vulnerabilities = data.get("vulnerabilities", [])
 
             for vuln in vulnerabilities:
-                cve = vuln.get("cve", {})
-                cve_id = cve.get("id", "")
-
-                # Extract severity
-                metrics = cve.get("metrics", {})
-                severity = "UNKNOWN"
-                cvss_score = None
-
-                if "cvssMetricV31" in metrics:
-                    cvss_data = metrics["cvssMetricV31"][0]["cvssData"]
-                    severity = cvss_data.get("baseSeverity", "UNKNOWN")
-                    cvss_score = cvss_data.get("baseScore")
-                elif "cvssMetricV2" in metrics:
-                    cvss_data = metrics["cvssMetricV2"][0]["cvssData"]
-                    cvss_score = cvss_data.get("baseScore")
-                    # Map CVSS v2 score to severity
-                    if cvss_score >= 7.0:
-                        severity = "HIGH"
-                    elif cvss_score >= 4.0:
-                        severity = "MEDIUM"
-                    else:
-                        severity = "LOW"
-
-                descriptions = cve.get("descriptions", [])
-                description = next((d["value"] for d in descriptions if d["lang"] == "en"), "")
-
-                item = {
-                    "source": "NVD",
-                    "type": "cve",
-                    "cve_id": cve_id,
-                    "title": f"{cve_id}: {description[:100]}...",
-                    "link": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
-                    "description": description,
-                    "severity": severity,
-                    "cvss_score": cvss_score,
-                    "published": cve.get("published", ""),
-                    "raw": cve,
-                }
-
-                item_id = self._generate_item_id(item)
-
-                if self._is_new_item(item_id) and self._matches_filters(item):
-                    items.append(item)
-                    self._mark_seen(item_id)
+                try:
+                    item = self._nvd_item(vuln)
+                    item_id = self._generate_item_id(item)
+                    if self._is_new_item(item_id) and self._matches_filters(item):
+                        items.append(item)
+                        self._mark_seen(item_id)
+                except Exception as exc:
+                    self.logger.warning("Skipping malformed NVD item: %s", type(exc).__name__)
 
             self.logger.info(f"Found {len(items)} new CVEs from NVD")
 
@@ -321,9 +469,65 @@ class FeedAggregator:
             time.sleep(6 if not api_key else 0.6)
 
         except Exception as exc:
-            self.logger.error("Error fetching NVD CVEs: %s", type(exc).__name__)
+            self._log_fetch_error("NVD CVEs", exc)
 
         return items
+
+    @staticmethod
+    def _nvd_item(vuln: Any) -> dict[str, Any]:
+        """Build an item from one NVD entry.
+
+        An entry without a CVE id is malformed and raises. Any other unusable
+        field is replaced by its default, so the CVE itself is kept.
+        """
+
+        def cvss(metrics: Any, version: str) -> dict[str, Any] | None:
+            try:
+                data = metrics[version][0]["cvssData"]
+            except (KeyError, IndexError, TypeError):
+                return None
+            return data if isinstance(data, dict) else None
+
+        cve = vuln["cve"]
+        cve_id = cve["id"]
+        if not isinstance(cve_id, str) or not cve_id:
+            raise ValueError("NVD entry has no CVE id")
+
+        # Extract severity
+        metrics = cve.get("metrics")
+        severity = "UNKNOWN"
+        cvss_score = None
+        if (data := cvss(metrics, "cvssMetricV31")) is not None:
+            severity = data.get("baseSeverity", "UNKNOWN")
+            cvss_score = _finite_number(data.get("baseScore"))
+        elif (data := cvss(metrics, "cvssMetricV2")) is not None:
+            cvss_score = _finite_number(data.get("baseScore"))
+            # Map CVSS v2 score to severity
+            if cvss_score is not None:
+                severity = "HIGH" if cvss_score >= 7 else "MEDIUM" if cvss_score >= 4 else "LOW"
+
+        descriptions = cve.get("descriptions")
+        description = next(
+            (
+                d["value"]
+                for d in (descriptions if isinstance(descriptions, list) else [])
+                if isinstance(d, dict) and d.get("lang") == "en" and isinstance(d.get("value"), str)
+            ),
+            "",
+        )
+        published = cve.get("published")
+        return {
+            "source": "NVD",
+            "type": "cve",
+            "cve_id": cve_id,
+            "title": f"{cve_id}: {description[:100]}...",
+            "link": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
+            "description": description,
+            "severity": severity if isinstance(severity, str) else "UNKNOWN",
+            "cvss_score": cvss_score,
+            "published": published if isinstance(published, str) else "",
+            "raw": cve,
+        }
 
     def fetch_vendor_advisories(self) -> list[dict[str, Any]]:
         """Fetch vendor security advisories"""
@@ -359,53 +563,40 @@ class FeedAggregator:
 
         try:
             self.logger.info("Fetching Microsoft advisories")
-            feed = feedparser.parse(self._fetch_bytes(url))
+            feed = self._parse_feed(url)
+            lookup_deadline = time.monotonic() + self.MSRC_LOOKUP_BUDGET_SECONDS
 
-            for entry in feed.entries:
+            def add_severity(item: dict[str, Any], entry: Any) -> None:
                 # Extract CVE number from GUID or title
                 cve_number = entry.get("id", "")
-                if not cve_number and "CVE-" in entry.get("title", ""):
-                    # Extract CVE from title
-                    title_parts = entry.get("title", "").split()
-                    for part in title_parts:
-                        if part.startswith("CVE-"):
-                            cve_number = part
-                            break
-
-                item = {
-                    "source": "Microsoft",
-                    "type": "advisory",
-                    "title": entry.get("title", ""),
-                    "link": entry.get("link", ""),
-                    "description": entry.get("summary", ""),
-                    "published": entry.get("published", ""),
-                    "raw": entry,
-                }
-
-                # Fetch detailed severity information from MSRC API
-                if cve_number and cve_number.startswith("CVE-"):
-                    severity_data = self._fetch_microsoft_cve_details(cve_number)
+                if not cve_number and "CVE-" in item["title"]:
+                    cve_number = next(
+                        (part for part in item["title"].split() if part.startswith("CVE-")), ""
+                    )
+                remaining = lookup_deadline - time.monotonic()
+                if cve_number.startswith("CVE-") and remaining > 0:
+                    severity_data = self._fetch_microsoft_cve_details(
+                        cve_number, timeout=min(self.FETCH_TIMEOUT_SECONDS, remaining)
+                    )
                     if severity_data:
                         item.update(severity_data)
 
-                item_id = self._generate_item_id(item)
-
-                if self._is_new_item(item_id) and self._matches_filters(item):
-                    items.append(item)
-                    self._mark_seen(item_id)
+            items.extend(self._new_entry_items(feed, "Microsoft", "advisory", enrich=add_severity))
 
             self.logger.info(f"Found {len(items)} new Microsoft advisories")
 
         except Exception as exc:
-            self.logger.error("Error fetching Microsoft advisories: %s", type(exc).__name__)
+            self._log_fetch_error("Microsoft advisories", exc)
 
         return items
 
-    def _fetch_microsoft_cve_details(self, cve_number: str) -> dict[str, Any] | None:
+    def _fetch_microsoft_cve_details(
+        self, cve_number: str, *, timeout: float | None = None
+    ) -> dict[str, Any] | None:
         """Fetch detailed CVE information from Microsoft MSRC API"""
         try:
             url = f"https://api.msrc.microsoft.com/sug/v2.0/en-US/vulnerability/{cve_number}"
-            data = json.loads(self._fetch_bytes(url))
+            data = json.loads(self._fetch_bytes(url, timeout=timeout))
             if isinstance(data, dict):
                 severity = data.get("severity", "UNKNOWN")
                 impact = data.get("impact", "")
@@ -450,34 +641,27 @@ class FeedAggregator:
 
         try:
             self.logger.info("Fetching Cisco advisories")
-            feed = feedparser.parse(self._fetch_bytes(url))
+            feed = self._parse_feed(url)
 
-            for entry in feed.entries:
-                item = {
-                    "source": "Cisco",
-                    "type": "advisory",
-                    "title": entry.get("title", ""),
-                    "link": entry.get("link", ""),
-                    "description": entry.get("summary", ""),
-                    "published": entry.get("published", ""),
-                    "raw": entry,
-                }
-
-                item_id = self._generate_item_id(item)
-
-                if self._is_new_item(item_id) and self._matches_filters(item):
-                    items.append(item)
-                    self._mark_seen(item_id)
+            items.extend(self._new_entry_items(feed, "Cisco", "advisory"))
 
             self.logger.info(f"Found {len(items)} new Cisco advisories")
 
         except Exception as exc:
-            self.logger.error("Error fetching Cisco advisories: %s", type(exc).__name__)
+            self._log_fetch_error("Cisco advisories", exc)
 
         return items
 
-    def aggregate(self) -> dict[str, Any]:
-        """Aggregate all sources and generate report"""
+    def aggregate(self, save_state: bool = True) -> dict[str, Any]:
+        """Aggregate all sources and generate a report.
+
+        By default the IDs of the returned items are saved as seen before this
+        returns, so items the caller then fails to store are never returned
+        again. A caller that stores items should instead pass
+        ``save_state=False``, store them, and call :meth:`commit_state` once that
+        succeeded. If it did not, discard this instance: the seen IDs stay in its
+        memory, while a new instance reloads the previous state.
+        """
         self.logger.info("Starting feed aggregation")
 
         all_items = []
@@ -485,7 +669,10 @@ class FeedAggregator:
         # Fetch from all sources
         for fetch in (self.fetch_rss_feeds, self.fetch_nvd_cves, self.fetch_vendor_advisories):
             try:
-                all_items.extend(fetch())
+                for item in fetch():
+                    normalized = self._normalize_item(item)
+                    if normalized is not None:
+                        all_items.append(normalized)
             except Exception as exc:
                 self.logger.error("Feed source failed: %s", type(exc).__name__)
 
@@ -510,11 +697,44 @@ class FeedAggregator:
         )
 
         # Save state
-        self._save_state()
+        if save_state:
+            # Not commit_state(): subclasses defer saving by overriding _save_state().
+            self._save_state()
 
         self.logger.info(f"Aggregation complete: {len(all_items)} total items")
 
         return report
+
+    def commit_state(self) -> None:
+        """Save the seen IDs after ``aggregate(save_state=False)``. See :meth:`aggregate`."""
+        self._save_state()
+
+    @staticmethod
+    def _normalize_item(item: Any) -> dict[str, Any] | None:
+        """Coerce the fields sorting, the summary and reports rely on; None drops the item."""
+        if not isinstance(item, dict):
+            return None
+        normalized = item.copy()
+        defaults = {
+            "source": "Unknown",
+            "type": "unknown",
+            "title": "",
+            "link": "",
+            "description": "",
+            "published": "",
+        }
+        # Optional: feed items have neither field.
+        if "severity" in normalized:
+            defaults["severity"] = "UNKNOWN"
+        for field, default in defaults.items():
+            value = normalized.get(field)
+            normalized[field] = (
+                # JSON may hold lone surrogates, which no UTF-8 file can.
+                value.encode(errors="replace").decode() if isinstance(value, str) else default
+            )
+        if "cvss_score" in normalized:
+            normalized["cvss_score"] = _finite_number(normalized["cvss_score"])
+        return normalized
 
     def _generate_summary(self, items: list[dict[str, Any]]) -> dict[str, Any]:
         """Generate summary statistics"""
