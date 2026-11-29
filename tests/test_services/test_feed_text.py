@@ -210,6 +210,9 @@ FOLLOWED: list[tuple[str, Tlp | None]] = [
     ("TLP:CLEAR" + " and or" * 50 + " RED", None),  # budget exhausted
     ("TLP:CLEAR" + " and or" * 50, None),
     ("TLP:CLEAR/UNKNOWN/RED", R),
+    ("TLP:CLEAR/PINK/RED", R),
+    ("TLP:CLEAR or FOO or AMBER", A),
+    ("(TLP:CLEAR)" + " and or" * 50 + " RED", None),
     ("TLP:CLEAR or UNKNOWN or AMBER", A),
     ("TLP:(CLEAR) or UNKNOWN", None),
     ("TLP: [CLEAR], FOO", None),
