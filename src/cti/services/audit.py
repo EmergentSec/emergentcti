@@ -114,11 +114,14 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from starlette.types import Message, Receive, Scope, Send
 
+    from cti.models.ai import AiProvider
+
 __all__ = [
     "ACTION_CATALOG",
     "AUDIT_RETENTION_BATCH_SIZE",
     "Actor",
     "ActorType",
+    "AiRequestAudit",
     "AuditOutcome",
     "AuditRetentionError",
     "AuditWriteError",
@@ -624,6 +627,71 @@ async def begin_disclosure(
         resource_id=_clip(resource_id, 64),
         resource_label=_clip(resource_label, 255),
     )
+
+
+class AiRequestAudit:
+    """``ai.request`` events for one outbound provider call.
+
+    ``begin`` is handed to the service or gateway as ``before_provider_call`` /
+    ``before_dispatch``: it writes ``initiated`` (strict) just before the
+    provider is contacted, so a failed write means a 503 and no provider call.
+    A cached model listing never calls it, so serving the cache records no
+    ``ai.request``. Summaries carry only ``{operation, provider, model,
+    error_code}`` plus identifiers passed as ``extra``: never the prompt, the
+    response text or a provider error message.
+    """
+
+    def __init__(
+        self,
+        actor: Actor,
+        operation: str,
+        provider: AiProvider,
+        model: str | None,
+        *,
+        extra: Mapping[str, object] | None = None,
+    ) -> None:
+        self.actor = actor
+        self.provider = provider.value
+        self.meta: dict[str, object] = {
+            "operation": operation,
+            "provider": provider.value,
+            "model": model,
+            **(extra or {}),
+        }
+        self.disclosure: Disclosure | None = None
+
+    async def begin(self) -> None:
+        self.disclosure = await begin_disclosure(
+            actor=self.actor,
+            action="ai.request",
+            resource_type="ai_provider",
+            resource_id=self.provider,
+            summary=self.meta,
+        )
+
+    async def finish(self, error_code: str | None) -> None:
+        if self.disclosure is None:  # The provider was not contacted.
+            return
+        await self.disclosure.record_outcome(
+            AuditOutcome.SUCCEEDED if error_code is None else AuditOutcome.FAILED,
+            {**self.meta, "error_code": error_code},
+        )
+
+    async def finish_unexpected(self) -> None:
+        await self.finish("internal_error")
+
+    async def not_attempted(self, db: AsyncSession, status_code: int, error_code: str) -> None:
+        """Refused before contacting the provider (e.g. not configured)."""
+        await db.rollback()
+        await record_independent(
+            actor=self.actor,
+            action="ai.request",
+            resource_type="ai_provider",
+            resource_id=self.provider,
+            outcome=AuditOutcome.FAILED,
+            summary={**self.meta, "error_code": error_code, "status": status_code},
+            strict=False,
+        )
 
 
 # Strong references for outcome writes that outlive a cancelled request.

@@ -49,6 +49,10 @@ def _error_response(error: ai_settings_service.AiSettingsServiceError) -> JSONRe
     )
 
 
+def _error_code(error: AiError | None) -> str | None:
+    return None if error is None else error.category.value
+
+
 # ── Audit helpers ────────────────────────────────────────────────────
 
 
@@ -74,68 +78,6 @@ async def _record_failure(
         summary={**(extra or {}), "error_code": error_code, "status": status},
         strict=False,
     )
-
-
-class _AiRequestAudit:
-    """``ai.request`` events for one outbound provider call.
-
-    ``begin`` is handed to the service as ``before_provider_call``: it writes
-    ``initiated`` (strict) just before the provider is contacted, so a failed
-    write means a 503 and no provider call. A cached model listing never calls
-    it, so serving the cache records no ``ai.request``. Summaries carry only
-    ``{operation, provider, model, error_code}``: never the prompt, the
-    response text or a provider error message.
-    """
-
-    def __init__(
-        self, actor: audit.Actor, operation: str, provider: AiProvider, model: str | None
-    ) -> None:
-        self.actor = actor
-        self.provider = provider.value
-        self.meta: dict[str, object] = {
-            "operation": operation,
-            "provider": provider.value,
-            "model": model,
-        }
-        self.disclosure: audit.Disclosure | None = None
-
-    async def begin(self) -> None:
-        self.disclosure = await audit.begin_disclosure(
-            actor=self.actor,
-            action="ai.request",
-            resource_type="ai_provider",
-            resource_id=self.provider,
-            summary=self.meta,
-        )
-
-    async def finish(self, error: AiError | None) -> None:
-        if self.disclosure is None:  # The provider was not contacted.
-            return
-        await self.disclosure.record_outcome(
-            audit.AuditOutcome.SUCCEEDED if error is None else audit.AuditOutcome.FAILED,
-            {**self.meta, "error_code": error.category.value if error is not None else None},
-        )
-
-    async def finish_unexpected(self) -> None:
-        if self.disclosure is not None:
-            await self.disclosure.record_outcome(
-                audit.AuditOutcome.FAILED, {**self.meta, "error_code": "internal_error"}
-            )
-
-    async def not_attempted(
-        self, db: AsyncSession, exc: ai_settings_service.AiSettingsServiceError
-    ) -> None:
-        """The service refused before contacting the provider (e.g. not configured)."""
-        await _record_failure(
-            db,
-            self.actor,
-            "ai.request",
-            "ai_provider",
-            resource_id=self.provider,
-            status=exc.status_code,
-            error_code=exc.error.category.value,
-            extra=self.meta,
-        )
 
 
 async def _current_default(db: AsyncSession) -> dict[str, object]:
@@ -242,19 +184,19 @@ async def check_provider(
         audit.audited_admin("ai.request", "ai_provider", resource_id_param="provider")
     ),
 ) -> AiCheckResult | JSONResponse:
-    request = _AiRequestAudit(audit.actor_from_auth(_auth), "check", provider, None)
+    request = audit.AiRequestAudit(audit.actor_from_auth(_auth), "check", provider, None)
     try:
         result = await ai_settings_service.check_provider(
             db, provider, before_provider_call=request.begin
         )
         await db.commit()
     except ai_settings_service.AiSettingsServiceError as exc:
-        await request.not_attempted(db, exc)
+        await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
     except Exception:
         await request.finish_unexpected()
         raise
-    await request.finish(result.error)
+    await request.finish(_error_code(result.error))
     return result
 
 
@@ -269,19 +211,19 @@ async def list_models(
 ) -> AiModelList | JSONResponse:
     # A fresh cached listing does not contact the provider: the service then
     # never calls ``request.begin`` and no ai.request event is recorded.
-    request = _AiRequestAudit(audit.actor_from_auth(_auth), "list_models", provider, None)
+    request = audit.AiRequestAudit(audit.actor_from_auth(_auth), "list_models", provider, None)
     try:
         result = await ai_settings_service.list_models(
             db, provider, refresh=refresh, before_provider_call=request.begin
         )
         await db.commit()
     except ai_settings_service.AiSettingsServiceError as exc:
-        await request.not_attempted(db, exc)
+        await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
     except Exception:
         await request.finish_unexpected()
         raise
-    await request.finish(result.error)
+    await request.finish(_error_code(result.error))
     return result
 
 
@@ -294,7 +236,9 @@ async def inference_test(
         audit.audited_admin("ai.request", "ai_provider", resource_id_param="provider")
     ),
 ) -> AiInferenceResult | JSONResponse:
-    request = _AiRequestAudit(audit.actor_from_auth(_auth), "inference_test", provider, data.model)
+    request = audit.AiRequestAudit(
+        audit.actor_from_auth(_auth), "inference_test", provider, data.model
+    )
     try:
         result = await ai_settings_service.inference_test(
             db,
@@ -306,12 +250,12 @@ async def inference_test(
         )
         await db.commit()
     except ai_settings_service.AiSettingsServiceError as exc:
-        await request.not_attempted(db, exc)
+        await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
     except Exception:
         await request.finish_unexpected()
         raise
-    await request.finish(result.error)
+    await request.finish(_error_code(result.error))
     return result
 
 
