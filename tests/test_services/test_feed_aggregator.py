@@ -487,7 +487,12 @@ def test_malformed_items_do_not_abort_sort_or_summary(
     ]
     monkeypatch.setattr(feed, "fetch_rss_feeds", lambda: items)
 
-    report = feed.aggregate(save_state=False)
+    try:
+        report = feed.aggregate(save_state=False)
+    except RecursionError:
+        # pytest takes minutes to render a recursion traceback over nested data.
+        report = None
+    assert report is not None, "deep nesting aborted the aggregation"
     by_title = {item["title"]: item for item in report["items"]}
     assert set(by_title) == {"bad", "good", "deep", "lone ? surrogate"}
     assert by_title["bad"]["severity"] == "UNKNOWN"
