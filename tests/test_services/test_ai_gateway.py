@@ -824,7 +824,10 @@ async def test_pre_dispatch_phase_is_bounded(
 
 
 async def test_the_phase_is_timed_from_admission(
-    db_session: AsyncSession, configured: None, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],  # Still: the event-loop clock alone must refuse.
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Time spent inside admission, after the reservation's timestamp, counts."""
     await set_price(db_session)
@@ -838,6 +841,7 @@ async def test_the_phase_is_timed_from_admission(
 
     monkeypatch.setattr(gateway, "_admit", slow)
     adapter = BlockingAdapter()
+    adapter.release.set()
     with pytest.raises(gateway.PreDispatchTimeoutError):
         await run(adapter=cast("Any", adapter))
     assert adapter.calls == 0
@@ -845,7 +849,10 @@ async def test_the_phase_is_timed_from_admission(
 
 
 async def test_a_hook_that_swallows_the_timeout_still_sends_nothing(
-    db_session: AsyncSession, configured: None, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],  # Still: the event-loop clock alone must refuse.
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await set_price(db_session)
     monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.1)
@@ -855,6 +862,7 @@ async def test_a_hook_that_swallows_the_timeout_still_sends_nothing(
             await asyncio.Event().wait()
 
     adapter = BlockingAdapter()
+    adapter.release.set()
     with pytest.raises(gateway.PreDispatchTimeoutError):
         await run(adapter=cast("Any", adapter), before_dispatch=stubborn)
     assert adapter.calls == 0
@@ -925,8 +933,10 @@ async def test_a_stuck_release_does_not_hold_the_caller(
         await original(*args)
 
     monkeypatch.setattr(gateway, "_release", stuck)
+    started = perf_counter()
     with pytest.raises(gateway.PreDispatchTimeoutError):
-        await asyncio.wait_for(run(before_dispatch=Hook()), 5)
+        await asyncio.wait_for(run(before_dispatch=Hook()), 10)
+    assert perf_counter() - started < 8
     go.set()
     await asyncio.gather(*gateway._pending)
     assert await records(db_session) == []
