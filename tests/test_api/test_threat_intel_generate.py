@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import uuid
 from decimal import Decimal
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from cti.core.dependencies import get_current_auth
 from cti.core.security import encrypt_config
@@ -24,6 +23,7 @@ from cti.schemas.ai import AiErrorCategory
 from cti.services import audit
 from cti.services.ai import gateway
 from cti.services.ai.base import AdapterUsage, AiAdapterError, make_ai_error
+from cti.services.threat_intel import pipeline
 from tests.policy_helpers import non_admin_client
 
 if TYPE_CHECKING:
@@ -45,6 +45,7 @@ class FakeAdapter:
         self.calls: list[tuple[str, str]] = []
         self.replies: dict[str, Any] = {"gpt-research": RESEARCH, "gpt-writer": REPORT}
         self.after_research: Any = None
+        self.truncated: set[str] = set()
 
     async def complete(
         self, api_key: str, model: str, prompt: str, max_output_tokens: int, **_: Any
@@ -55,7 +56,9 @@ class FakeAdapter:
             raise reply
         if model == "gpt-research" and self.after_research is not None:
             await self.after_research()
-        return AdapterUsage(input_tokens=10, output_tokens=5, text=reply)
+        return AdapterUsage(
+            input_tokens=10, output_tokens=5, text=reply, truncated=model in self.truncated
+        )
 
     @property
     def models(self) -> list[str]:
@@ -312,6 +315,72 @@ async def test_item_restricted_between_stages_never_reaches_the_writer(
     assert await rows(db_session, Report) == []
 
 
+@pytest.mark.parametrize("change", [{"is_active": False}, {"role": UserRole.user}])
+async def test_admin_demoted_during_research_never_reaches_the_writer(
+    admin, db_session, configured, item, adapter, change
+) -> None:
+    async def demote() -> None:
+        await db_session.execute(
+            update(User).values(**change).execution_options(synchronize_session=False)
+        )
+        await db_session.commit()
+
+    adapter.after_research = demote
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_not_approved"
+    assert adapter.models == ["gpt-research"]
+    assert await rows(db_session, Report) == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        REPORT,
+        "# bad \ud800 surrogate \x00 nul\n\nText.",
+        "# \u202e\u200b\n\nText.",
+        "#\n\nText.",
+        "# " + "t" * 5000 + "\n\nText.",
+        '# "quoted" \\ </script> \u2028 {"a": 1}\n\nText.',
+        "Text only.",
+        "\ufeff# T\n\nText.",
+        "# " + "\U0001f600" * 600 + "x\n\nText.",
+    ],
+)
+async def test_success_is_always_the_documented_json(
+    admin, db_session, configured, item, adapter, reply
+) -> None:
+    adapter.replies["gpt-writer"] = reply
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    result = json.loads(response.content.decode("utf-8"))
+    [report] = await rows(db_session, Report)
+    assert result == {
+        "report_id": str(report.id),
+        "item_id": str(item.id),
+        "title": report.title,
+    }
+    assert report.title and len(report.title) <= 500 and report.title.isprintable()
+
+
+async def test_unreturnable_result_saves_no_report(
+    admin, db_session, configured, item, adapter, monkeypatch
+) -> None:
+    original = pipeline.generate_report
+
+    async def without_title(*args: Any, **kwargs: Any) -> Any:
+        result = await original(*args, **kwargs)
+        return pipeline.GenerateReportResult(result.report_id, result.item_id, None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipeline, "generate_report", without_title)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 500
+    assert set(response.json()) == {"detail"}
+    await db_session.rollback()
+    assert await rows(db_session, Report) == []
+
+
 async def test_item_changed_between_stages_never_reaches_the_writer(
     admin, db_session, configured, item, adapter
 ) -> None:
@@ -396,33 +465,34 @@ async def test_provider_error_saves_no_report(
     assert (last.outcome, last.summary["error_code"]) == ("failed", "rate_limited")
 
 
-@pytest.mark.parametrize("model", ["gpt-research", "gpt-writer"])
-@pytest.mark.parametrize("reply", [None, "  \n"])
+FOOTER_ONLY = "MISTAKES: none\nFRICTION: none\nWISHES: none\n"
+
+
+@pytest.mark.parametrize(
+    ("model", "sent"),
+    [("gpt-research", ["gpt-research"]), ("gpt-writer", ["gpt-research", "gpt-writer"])],
+)
+@pytest.mark.parametrize(
+    "reply", [None, "  \n", FOOTER_ONLY, "\u200b", "\u3164\u2800", "&nbsp;", "<!-- x -->"]
+)
 async def test_empty_output_saves_no_report(
-    admin, db_session, configured, item, adapter, model, reply
+    admin, db_session, configured, item, adapter, model, sent, reply
 ) -> None:
     adapter.replies[model] = reply
     response = await admin.post(URL, json=body(item))
     assert response.status_code == 502
+    assert adapter.models == sent
     assert await rows(db_session, Report) == []
-    assert (await ai_events(db_session))[-1].summary["error_code"] == "empty_output"
+    last = (await ai_events(db_session))[-1]
+    assert (last.outcome, last.summary["error_code"]) == ("failed", "empty_output")
 
 
-@pytest.mark.parametrize(
-    ("action", "sent"),
-    [("threat_research", 1), ("report_write", 2)],
-)
+@pytest.mark.parametrize(("model", "sent"), [("gpt-research", 1), ("gpt-writer", 2)])
 async def test_truncated_output_saves_no_report(
-    admin, db_session, configured, item, adapter, monkeypatch, action, sent
+    admin, db_session, configured, item, adapter, model, sent
 ) -> None:
-    original = gateway.run_inference
-
-    async def truncating(*args: Any, **kwargs: Any) -> Any:
-        result = await original(*args, **kwargs)
-        fields = {name: getattr(result, name) for name in result.__dataclass_fields__}
-        return SimpleNamespace(**{**fields, "truncated": kwargs["action"].value == action})
-
-    monkeypatch.setattr(gateway, "run_inference", truncating)
+    """The real gateway outcome: a renamed field would fail here."""
+    adapter.truncated = {model}
     response = await admin.post(URL, json=body(item))
     assert response.status_code == 502
     assert "max_output_tokens" in response.json()["detail"]
@@ -435,10 +505,15 @@ async def test_unexpected_adapter_error_is_audited_as_failed(
     admin, db_session, configured, item, adapter
 ) -> None:
     adapter.replies["gpt-writer"] = RuntimeError("boom")
-    with pytest.raises(RuntimeError):
-        await admin.post(URL, json=body(item))
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 500
+    assert set(response.json()) == {"detail"} and "boom" not in response.text
     last = (await ai_events(db_session))[-1]
     assert (last.outcome, last.summary["error_code"]) == ("failed", "internal_error")
+    [failed] = [
+        e for e in await rows(db_session, AuditEvent) if e.action == "threat_intel.generate_report"
+    ]
+    assert failed.summary["reason"] == "internal_error"
     assert await rows(db_session, Report) == []
 
 

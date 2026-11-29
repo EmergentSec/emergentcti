@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +36,7 @@ RAW_ITEM = {
     "cvss_score": 8.1,
     "published": "2026-11-08",
     "raw": {"bulky": True},
+    "fetched_from": "https://services.nvd.nist.gov",
 }
 
 
@@ -121,40 +121,142 @@ async def test_in_text_marking_is_stored_and_red_is_hidden_from_api_keys(
     }
 
 
+async def fetch_failures(db: AsyncSession) -> list[dict[str, Any] | None]:
+    found = await db.scalars(select(AuditEvent).where(AuditEvent.action == "threat_intel.fetch"))
+    return [event.summary for event in found if event.outcome == "failed"]
+
+
 async def test_storage_failure_does_not_mark_items_seen(
-    client: AsyncClient, data_dir: Path, monkeypatch
+    client: AsyncClient, db_session: AsyncSession, data_dir: Path, monkeypatch
 ) -> None:
     stub_sources(monkeypatch, lambda: [dict(RAW_ITEM)])
 
     async def broken(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("database down")
+        raise RuntimeError("database down: FEED-BODY-MARK")
 
-    monkeypatch.setattr(pipeline, "store_items", broken)
-    with pytest.raises(RuntimeError):
-        await client.post(f"{BASE}/fetch")
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "store_items", broken)
+        response = await client.post(f"{BASE}/fetch")
+    assert response.status_code == 500
+    assert set(response.json()) == {"detail"}
+    assert "FEED-BODY-MARK" not in response.text
+    assert await fetch_failures(db_session) == [{"reason": "internal_error", "status": 500}]
     assert not (data_dir / "state.json").exists()
-    monkeypatch.undo()
     # The guard was released: nothing is stuck on 409.
     assert pipeline._FETCH_GUARD.acquire(blocking=False)
     pipeline._FETCH_GUARD.release()
 
 
+async def test_commit_failure_does_not_mark_items_seen(
+    client: AsyncClient, db_session: AsyncSession, data_dir: Path, monkeypatch
+) -> None:
+    """Seen-state first would lose these items for good."""
+    stub_sources(monkeypatch, lambda: [dict(RAW_ITEM)])
+    original = db_session.commit
+
+    async def failing() -> None:
+        if any(isinstance(row, ThreatIntelItem) for row in db_session.identity_map.values()):
+            raise RuntimeError("commit failed")
+        await original()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db_session, "commit", failing)
+        response = await client.post(f"{BASE}/fetch")
+    assert response.status_code == 500
+    assert not (data_dir / "state.json").exists()
+    assert (await client.post(f"{BASE}/fetch")).json()["total_items"] == 1
+    assert (data_dir / "state.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("stored", "refetched", "expected"),
+    [
+        ("TLP:RED", "plain", "red"),
+        ("TLP:AMBER", "plain", "amber"),
+        ("TLP:AMBER", "TLP:PURPLE", "amber"),
+        ("TLP:PURPLE", "plain", None),
+        ("TLP:GREEN", "plain", "green"),
+        ("plain", "TLP:GREEN", "green"),
+        ("plain", "TLP:PURPLE", None),
+        ("TLP:PURPLE", "TLP:AMBER", "amber"),
+        ("plain", "TLP:RED", "red"),
+        ("plain", "other", "clear"),
+    ],
+)
+async def test_refetch_may_tighten_but_never_loosen(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    data_dir: Path,
+    monkeypatch,
+    stored,
+    refetched,
+    expected,
+) -> None:
+    for text in (stored, refetched):
+        stub_sources(monkeypatch, lambda text=text: [{**RAW_ITEM, "description": text}])
+        assert (await client.post(f"{BASE}/fetch")).status_code == 200
+    row = (await db_session.scalars(select(ThreatIntelItem))).one()
+    await db_session.refresh(row)
+    assert (row.description, row.tlp) == (refetched, expected)
+
+
+@pytest.mark.parametrize("markings", [("plain", "TLP:RED"), ("TLP:RED", "plain")])
+async def test_twins_in_one_fetch_take_the_tightest_marking(
+    client: AsyncClient, db_session: AsyncSession, data_dir: Path, monkeypatch, markings
+) -> None:
+    stub_sources(monkeypatch, lambda: [{**RAW_ITEM, "description": m} for m in markings])
+    await client.post(f"{BASE}/fetch")
+    assert (await db_session.scalars(select(ThreatIntelItem))).one().tlp == "red"
+
+
+@pytest.mark.parametrize(
+    ("fetched_from", "tlp"),
+    [("https://services.nvd.nist.gov", "clear"), ("https://evil.example", None), (None, None)],
+)
+async def test_item_from_another_host_is_unspecified(
+    client: AsyncClient, data_dir: Path, monkeypatch, fetched_from, tlp
+) -> None:
+    item = {**RAW_ITEM, "fetched_from": fetched_from}
+    stub_sources(monkeypatch, lambda: [item])
+    [stored] = (await client.post(f"{BASE}/fetch")).json()["items"]
+    assert stored["tlp"] == tlp
+    assert "fetched_from" not in stored
+
+
+async def test_rss_category_marking_reaches_the_stored_item(
+    client: AsyncClient, db_session: AsyncSession, data_dir: Path, httpx_mock
+) -> None:
+    url = "https://partner.example/rss"
+    feeds = [{"name": "Partner", "url": url, "tlp": "green"}]
+    (data_dir / "config.json").write_text(
+        json.dumps({"state_file": "state.json", "rss_feeds": feeds})
+    )
+    httpx_mock.add_response(
+        url=url,
+        text="<rss><channel><item><title>a</title><category>TLP:RED</category></item>"
+        "<item><title>b</title><category>news</category></item></channel></rss>",
+    )
+    assert (await client.post(f"{BASE}/fetch")).status_code == 200
+    stored = await db_session.scalars(select(ThreatIntelItem))
+    assert {row.title: row.tlp for row in stored} == {"a": "red", "b": "green"}
+
+
 async def test_fetch_does_not_block_the_event_loop(
     client: AsyncClient, data_dir: Path, monkeypatch
 ) -> None:
-    def slow() -> list[dict[str, Any]]:
-        time.sleep(0.5)
+    """The fetch can only finish if the loop runs while it is in progress."""
+    loop = asyncio.get_running_loop()
+    loop_ran = threading.Event()
+    results: list[bool] = []
+
+    def waits_for_the_loop() -> list[dict[str, Any]]:
+        loop.call_soon_threadsafe(loop_ran.set)
+        results.append(loop_ran.wait(30))
         return []
 
-    stub_sources(monkeypatch, slow)
-    fetching = asyncio.create_task(client.post(f"{BASE}/fetch"))
-    worst = 0.0
-    while not fetching.done():
-        before = time.perf_counter()
-        await asyncio.sleep(0.01)
-        worst = max(worst, time.perf_counter() - before)
-    assert (await fetching).status_code == 200
-    assert worst < 0.3
+    stub_sources(monkeypatch, waits_for_the_loop)
+    assert (await client.post(f"{BASE}/fetch")).status_code == 200
+    assert results == [True]
 
 
 async def test_concurrent_fetch_is_409(client: AsyncClient, data_dir: Path, monkeypatch) -> None:
@@ -237,6 +339,27 @@ async def test_configuration_errors_do_not_leak_paths(
     assert str(data_dir) not in response.text
     if config is None:
         assert "THREAT_INTEL_DATA_DIR" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("config", "named"),
+    [
+        ("[]", "top level"),
+        ('{"rss_feeds": [{}]}', "url"),
+        ('{"rss_feeds": ["x"]}', "entry 1"),
+        ('{"rss_feeds": null}', "rss_feeds"),
+    ],
+)
+async def test_malformed_configuration_is_clear_and_audited(
+    client: AsyncClient, db_session: AsyncSession, data_dir: Path, config: str, named: str
+) -> None:
+    (data_dir / "config.json").write_text(config)
+    response = await client.post(f"{BASE}/fetch")
+    assert response.status_code == 500
+    assert named in response.json()["detail"]
+    assert await fetch_failures(db_session) == [{"reason": "config_invalid", "status": 500}]
+    assert pipeline._FETCH_GUARD.acquire(blocking=False)
+    pipeline._FETCH_GUARD.release()
 
 
 async def test_items_require_admin(app: FastAPI, client: AsyncClient) -> None:

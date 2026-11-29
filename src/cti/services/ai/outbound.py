@@ -8,17 +8,17 @@ exception at the end of this module covers server-fetched feed items only. See
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
-import html
 import json
 import re
+import secrets
 import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.orm import load_only, raiseload, selectinload
@@ -29,10 +29,17 @@ from cti.models.api_key import ApiKey
 from cti.models.observable import Observable
 from cti.models.report import Report
 from cti.models.threat_intel import ThreatIntelItem
-from cti.models.tlp import Tlp
 from cti.models.user import User, UserRole
 from cti.schemas.ai import AiErrorCategory
 from cti.schemas.ai_outbound import OutboundPreview, OutboundPreviewItem
+from cti.services.ai.feed_text import (
+    answer_text,
+    feed_item_marking,
+    redact_url_credentials,
+    safe_http_url,
+    strip_invisible,
+    tightest,
+)
 from cti.services.ai.outbound_types import ApprovedOutbound, FeedResearch, OutboundRef
 from cti.services.tlp import (
     EXTERNAL_AI,
@@ -41,7 +48,6 @@ from cti.services.tlp import (
     hide_red_for,
     is_shareable,
     marking_key,
-    more_restrictive,
     not_red_clause,
     parse_tlp,
 )
@@ -53,6 +59,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.elements import ColumnElement
 
     from cti.core.dependencies import AuthSubject
+    from cti.models.tlp import Tlp
     from cti.services.ai.gateway import InferenceOutcome
     from cti.services.ai.outbound_types import PreviewItemType
 
@@ -77,8 +84,9 @@ _DESTINATIONS: Mapping[AiProvider, tuple[str, str]] = {
     AiProvider.XAI: ("xAI", "api.x.ai"),
 }
 
+#: Anchored to the start of a run of ``<``: retrying inside one is quadratic.
 _DELIMITER_PATTERN = re.compile(
-    r"(?i)<{2,}\s*(?:BEGIN|END)[\s_-]*UNTRUSTED[\s_-]*CTI[\s_-]*DATA"
+    r"(?i)(?<!<)<{2,}+\s*(?:BEGIN|END)[\s_-]*UNTRUSTED[\s_-]*CTI[\s_-]*DATA"
     r"(?:[\s_:-]*[a-f0-9]+)?\s*>{0,3}"
 )
 _PEM_PATTERN = re.compile(
@@ -116,6 +124,11 @@ _SECRET_PATTERNS = (
     _GITHUB_TOKEN_PATTERN,
     _PROVIDER_KEY_PATTERN,
 )
+
+
+#: Never leaves this process and is not derived from any setting: a seal is only
+#: ever checked by the process that made it.
+_SEAL_KEY = secrets.token_bytes(32)
 
 
 class OutboundApprovalError(PermissionError):
@@ -231,6 +244,106 @@ def _digest(
     )
     signature = hmac.new(_hmac_secret(), message, hashlib.sha256).hexdigest()
     return f"{expires_unix}.{signature}"
+
+
+# ── Seals ──────────────────────────────────────────────────────────────────
+#
+# Proof, checked at runtime, that this module made a value and that no field of
+# it changed since. Python cannot hide the key from code in the same process;
+# this stops a value built, copied or altered elsewhere, not a hostile module.
+
+
+def _seal(kind: str, *fields: object) -> str:
+    message = json.dumps([kind, *fields], ensure_ascii=True, separators=(",", ":")).encode()
+    return hmac.new(_SEAL_KEY, message, hashlib.sha256).hexdigest()
+
+
+def _seal_matches(value: object, kind: str, *fields: object) -> bool:
+    if type(value) is not str:
+        return False
+    return hmac.compare_digest(
+        value.encode("utf-8", "surrogatepass"), _seal(kind, *fields).encode()
+    )
+
+
+def _seal_approval(
+    *,
+    provider: AiProvider,
+    model: str,
+    digest: str,
+    content: str,
+    item_refs: tuple[OutboundRef, ...],
+) -> ApprovedOutbound:
+    refs = [[ref.type, ref.id] for ref in item_refs]
+    return ApprovedOutbound(
+        provider=provider,
+        model=model,
+        digest=digest,
+        content=content,
+        item_refs=item_refs,
+        seal=_seal("approval", provider.value, model, digest, content, refs),
+    )
+
+
+def approval_is_sealed(approved: object) -> bool:
+    """Whether ``approved`` is exactly as this module made it."""
+    if type(approved) is not ApprovedOutbound:
+        return False
+    try:
+        refs = [[ref.type, ref.id] for ref in approved.item_refs]
+        # A str subclass could compare equal to anything.
+        texts = [approved.model, approved.digest, approved.content]
+        texts.extend(text for ref in refs for text in ref)
+        if type(approved.provider) is not AiProvider or any(type(t) is not str for t in texts):
+            return False
+        return _seal_matches(
+            approved.seal,
+            "approval",
+            approved.provider.value,
+            approved.model,
+            approved.digest,
+            approved.content,
+            refs,
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def seal_outcome(
+    approved: ApprovedOutbound, *, record_id: uuid.UUID, text: str | None, truncated: bool
+) -> str:
+    """Seal a provider's answer to ``approved``. Only the gateway may call this."""
+    return _seal("outcome", approved.seal, str(record_id), text, truncated)
+
+
+def _outcome_is_sealed(approved: ApprovedOutbound, outcome: InferenceOutcome) -> bool:
+    try:
+        return _seal_matches(
+            outcome.seal,
+            "outcome",
+            approved.seal,
+            str(outcome.record_id),
+            outcome.text,
+            outcome.truncated,
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _research_is_sealed(research: object) -> bool:
+    if type(research) is not FeedResearch:
+        return False
+    try:
+        return _seal_matches(
+            research.seal,
+            "research",
+            research.actor_id,
+            str(research.item_id),
+            research.item_fingerprint,
+            research.text,
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _expiry_from_digest(digest: str) -> datetime:
@@ -517,7 +630,7 @@ async def approve(
     included_refs = tuple(
         OutboundRef(type=item.type, id=item.id) for item in preview.items if item.included
     )
-    return ApprovedOutbound(
+    return _seal_approval(
         provider=provider,
         model=model,
         digest=digest,
@@ -545,70 +658,9 @@ _WRITER_SKILL = "threat_report_writer"
 _STAGE_RESEARCH = "feed_research"
 _STAGE_WRITER = "feed_writer"
 
-_TLP_TEXT: Mapping[str, Tlp] = {
-    "white": Tlp.CLEAR,
-    **{marking.value: marking for marking in Tlp},
-}
-_TLP_KNOWN_PATTERN = re.compile(
-    r"\btlp[\s:_-]{1,3}(amber\s*\+\s*strict|amber|clear|white|green|red)\b", re.IGNORECASE
-)
-_TLP_LABEL_PATTERN = re.compile(r"\btlp\s*:", re.IGNORECASE)
-
-
-_TELEMETRY_FOOTER_PATTERN = re.compile(
-    r"\nMISTAKES:.*?\nFRICTION:.*?\nWISHES:.*?\s*\Z", re.DOTALL | re.IGNORECASE
-)
-
 
 class FeedItemNotFoundError(LookupError):
     """No server-held feed item has this id."""
-
-
-def strip_telemetry_footer(text: str) -> str:
-    """Drop the self-report some models append after their answer."""
-    return _TELEMETRY_FOOTER_PATTERN.sub("", text).rstrip() + "\n"
-
-
-def _strip_invisible(value: str) -> str:
-    """Drop control and format characters (zero-width, bidi, tag characters).
-
-    They can split a delimiter or a secret so that neither is recognised, and
-    hide instructions from a human reader.
-    """
-    return "".join(
-        character
-        for character in value
-        if character in "\n\t" or unicodedata.category(character) not in ("Cc", "Cf", "Cs")
-    )
-
-
-def feed_item_marking(source: str | None, *texts: str | None) -> Tlp | None:
-    """Effective marking of a feed item: its feed's marking and any in its text.
-
-    The rule matches observables (``tlp.effective_tlp_expr``): the most
-    restrictive input wins, except that any Unspecified input below AMBER makes
-    the result Unspecified. An unknown marking, in the column or after a
-    ``TLP:`` label in the text, counts as Unspecified, which ``EXTERNAL_AI``
-    refuses. So text can only tighten a marking, never loosen it.
-    """
-    highest: Tlp | None = None
-    unspecified = source is None
-    try:
-        highest = parse_tlp(source)
-    except ValueError:
-        unspecified = True
-    for text in texts:
-        visible = _strip_invisible(unicodedata.normalize("NFKC", html.unescape(text or "")))
-        known = list(_TLP_KNOWN_PATTERN.finditer(visible))
-        for match in known:
-            token = re.sub(r"\s", "", match.group(1)).lower()
-            highest = more_restrictive(highest, _TLP_TEXT[token])
-        labelled = {match.start() for match in _TLP_LABEL_PATTERN.finditer(visible)}
-        if labelled - {match.start() for match in known}:
-            unspecified = True
-    if unspecified and highest in (None, Tlp.CLEAR, Tlp.GREEN):
-        return None
-    return highest
 
 
 def _require_interactive_admin(auth: AuthSubject) -> None:
@@ -617,30 +669,27 @@ def _require_interactive_admin(auth: AuthSubject) -> None:
         raise SharingNotApprovedError
 
 
+async def _require_current_admin(db: AsyncSession, auth: AuthSubject) -> None:
+    """As :func:`_require_interactive_admin`, and still so in the database."""
+    _require_interactive_admin(auth)
+    row = (await db.execute(select(User.role, User.is_active).where(User.id == auth.id))).first()
+    if row is None or row.role != UserRole.admin or not row.is_active:
+        raise SharingNotApprovedError
+
+
 def _skill(name: str) -> str:
     return (_SKILLS_DIR / f"{name}.md").read_text(encoding="utf-8").strip()
 
 
+def redact_feed_text(value: str) -> str:
+    """Untrusted text without hidden characters, delimiters or credentials."""
+    visible = strip_invisible(unicodedata.normalize("NFKC", strip_invisible(value)))
+    return _redact(redact_url_credentials(visible))[0]
+
+
 def _feed_text(value: str | None, limit: int) -> str | None:
     """Redact before truncating, so a cut can never expose part of a secret."""
-    if value is None:
-        return None
-    return _redact(_strip_invisible(value))[0][:limit]
-
-
-def safe_http_url(value: object) -> str | None:
-    """``value`` if it is an absolute http(s) URL fit to store, else ``None``."""
-    if not isinstance(value, str) or len(value) > 2048:
-        return None
-    if any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in value):
-        return None
-    try:
-        parsed = urlsplit(value)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-            return None
-    except ValueError:
-        return None
-    return value
+    return None if value is None else redact_feed_text(value)[:limit]
 
 
 def _feed_payload(item: ThreatIntelItem, tlp: Tlp | None) -> dict[str, Any]:
@@ -659,6 +708,25 @@ def _feed_payload(item: ThreatIntelItem, tlp: Tlp | None) -> dict[str, Any]:
     }
 
 
+def _send_time_marking(item: ThreatIntelItem) -> Tlp | None:
+    """The stored marking, the source's current one, and any in what is sent."""
+    # Late: the package imports the pipeline, which imports this module.
+    from cti.services.threat_intel.feed_config import current_marking
+
+    configured = current_marking(item.item_type, item.source_name)
+    texts = (
+        item.title,
+        item.description,
+        item.source_name,
+        item.item_type,
+        item.cve_id,
+        item.link,
+        item.severity,
+        item.published,
+    )
+    return tightest(feed_item_marking(item.tlp, *texts), feed_item_marking(configured))
+
+
 async def _shareable_feed_payload(db: AsyncSession, item_id: uuid.UUID) -> dict[str, Any]:
     """The item's current row, gated by TLP, as a bounded and redacted payload."""
     item = await db.scalar(
@@ -668,10 +736,15 @@ async def _shareable_feed_payload(db: AsyncSession, item_id: uuid.UUID) -> dict[
     )
     if item is None:
         raise FeedItemNotFoundError
-    tlp = feed_item_marking(item.tlp, item.title, item.description, item.source_name)
+    # Off the event loop: it reads the configuration and scans up to 100,000
+    # characters. Only loaded columns are read there, never the session.
+    snapshot = ThreatIntelItem(
+        **{column.key: getattr(item, column.key) for column in ThreatIntelItem.__table__.columns}
+    )
+    tlp = await asyncio.to_thread(_send_time_marking, snapshot)
     if not is_shareable(tlp, EXTERNAL_AI):
         raise SharingForbiddenError
-    return _feed_payload(item, tlp)
+    return await asyncio.to_thread(_feed_payload, snapshot, tlp)
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -704,7 +777,7 @@ def _approve_feed(
     content = (
         f"{instructions}\n\nToday's date (UTC): {_utcnow():%Y-%m-%d}\n\n{_render_content(payloads)}"
     )
-    return ApprovedOutbound(
+    return _seal_approval(
         provider=provider,
         model=model,
         digest=_feed_digest(stage, provider, model, _actor_id(auth), content, str(item_id)),
@@ -726,7 +799,7 @@ async def approve_feed_research(
     :class:`FeedItemNotFoundError`, :class:`SharingForbiddenError` (TLP) or
     :class:`SharingNotApprovedError` (API key or non-admin).
     """
-    _require_interactive_admin(auth)
+    await _require_current_admin(db, auth)
     payload = await _shareable_feed_payload(db, item_id)
     return _approve_feed(
         auth, _STAGE_RESEARCH, provider, model, item_id, _skill(_RESEARCH_SKILL), [payload]
@@ -738,10 +811,12 @@ def feed_research(
 ) -> FeedResearch:
     """Seal the output of an approved research call for the writer stage.
 
-    Refuses anything that is not a complete answer to a research approval this
-    actor holds, so free-form text cannot be passed off as research.
+    Refuses anything but the gateway's own, complete answer to a research
+    approval this actor holds, so free-form text cannot be passed off as research.
     """
     _require_interactive_admin(auth)
+    if not approval_is_sealed(approved) or not _outcome_is_sealed(approved, outcome):
+        raise SharingNotApprovedError
     if len(approved.item_refs) != 1 or approved.item_refs[0].type != "feed_item":
         raise SharingNotApprovedError
     item_id = approved.item_refs[0].id
@@ -755,20 +830,17 @@ def feed_research(
     )
     if not hmac.compare_digest(expected, approved.digest):
         raise SharingNotApprovedError
-    text = outcome.text
-    if (
-        not outcome.ok
-        or outcome.record_id is None
-        or getattr(outcome, "truncated", False)
-        or text is None
-        or not text.strip()
-    ):
+    text = answer_text(outcome.text)
+    if not outcome.ok or outcome.truncated or not text:
         raise SharingNotApprovedError
+    actor_id = _actor_id(auth)
+    fingerprint = _content_fingerprint(approved.content)
     return FeedResearch(
-        actor_id=_actor_id(auth),
+        actor_id=actor_id,
         item_id=uuid.UUID(item_id),
-        item_fingerprint=_content_fingerprint(approved.content),
-        text=strip_telemetry_footer(text),
+        item_fingerprint=fingerprint,
+        text=text,
+        seal=_seal("research", actor_id, str(uuid.UUID(item_id)), fingerprint, text),
     )
 
 
@@ -789,13 +861,14 @@ async def approve_feed_writer(
 ) -> ApprovedOutbound:
     """Approve sending the item and its research to the writer model.
 
-    Reloads the item and re-checks TLP. An item that changed since research, or
-    research held by another actor, is ``sharing_not_approved``.
+    Reloads the user and the item and re-checks TLP. A user who is no longer an
+    active admin, an item that changed since research, or research held by
+    another actor, is ``sharing_not_approved``.
     """
-    _require_interactive_admin(auth)
+    await _require_current_admin(db, auth)
     if environment not in FEED_ENVIRONMENTS:
         raise ValueError("Unknown environment")
-    if research.actor_id != _actor_id(auth):
+    if not _research_is_sealed(research) or research.actor_id != _actor_id(auth):
         raise SharingNotApprovedError
     payload = await _shareable_feed_payload(db, research.item_id)
     if not hmac.compare_digest(_fingerprint(payload), research.item_fingerprint):

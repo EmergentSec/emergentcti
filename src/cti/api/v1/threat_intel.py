@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +30,7 @@ from cti.services.ai.base import make_ai_error
 from cti.services.threat_intel import pipeline
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _GENERATE = "threat_intel.generate_report"
 _FETCH = "threat_intel.fetch"
@@ -60,6 +63,23 @@ async def _record_failure(
         outcome=audit.AuditOutcome.FAILED,
         summary={"reason": reason, "status": status},
         strict=False,
+    )
+
+
+async def _unexpected(
+    db: AsyncSession, actor: audit.Actor, action: str, resource_id: str, exc: Exception
+) -> HTTPException:
+    """Record an unforeseen failure; return the response to raise.
+
+    Only the exception's class is logged: its message may quote feed text,
+    model output or SQL parameters.
+    """
+    logger.error("%s failed unexpectedly: %s", action, type(exc).__name__)
+    await _record_failure(
+        db, actor, action, resource_id=resource_id, status=500, reason="internal_error"
+    )
+    return HTTPException(
+        status_code=500, detail="The request failed unexpectedly. See the server log."
     )
 
 
@@ -124,6 +144,8 @@ async def fetch_feeds(
             reason=exc.reason,
         )
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except Exception as exc:
+        raise await _unexpected(db, actor, _FETCH, "fetch", exc) from None
     visible = pipeline.visible_items(auth, rows)
     return FeedFetchResponse(
         timestamp=result.timestamp,
@@ -157,6 +179,20 @@ async def generate_report(
         result = await pipeline.generate_report(
             db, auth, actor=actor, item_id=data.item_id, environment=data.environment
         )
+        # Before the commit: a report must not be saved and then fail to be returned.
+        response = GenerateReportResponse(
+            report_id=result.report_id, item_id=result.item_id, title=result.title
+        )
+        # The title is model output: the event names the report, never its text.
+        audit.record(
+            db,
+            actor=actor,
+            action=_GENERATE,
+            resource_type="threat_intel",
+            resource_id=result.report_id,
+            summary={"item_id": str(result.item_id)},
+        )
+        await db.commit()
     except (ai_settings_service.AiSettingsServiceError, gateway.GatewayRejectionError) as exc:
         await failed(exc.status_code, exc.error.category.value)
         return _ai_error(exc.status_code, exc.error)
@@ -169,17 +205,8 @@ async def generate_report(
     except pipeline.ThreatIntelError as exc:
         await failed(exc.status_code, exc.reason)
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
-    # The title is model output: the event names the report, never its text.
-    audit.record(
-        db,
-        actor=actor,
-        action=_GENERATE,
-        resource_type="threat_intel",
-        resource_id=result.report_id,
-        summary={"item_id": str(result.item_id)},
-    )
-    await db.commit()
-    return GenerateReportResponse(
-        report_id=result.report_id, item_id=result.item_id, title=result.title
-    )
+    except HTTPException:  # The audit log is down: 503, and nothing to record it with.
+        raise
+    except Exception as exc:
+        raise await _unexpected(db, actor, _GENERATE, str(data.item_id), exc) from None
+    return response

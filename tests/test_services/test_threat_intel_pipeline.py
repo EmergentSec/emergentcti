@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from cti.services.ai import outbound
-from cti.services.threat_intel import pipeline
+from cti.services.ai import feed_text
+from cti.services.threat_intel import feed_config, pipeline
 from cti.services.threat_intel.feed_aggregator import FeedAggregator, FeedAggregatorError
 
 
@@ -80,7 +80,7 @@ def test_clean_item_bounds_and_types() -> None:
 
 
 def test_source_markings_fail_closed() -> None:
-    markings = pipeline.source_markings(
+    markings = feed_config.source_markings(
         {
             "rss_feeds": [
                 {"name": "SANS ISC", "url": "https://isc.sans.edu/rssfeed.xml"},  # shipped
@@ -103,12 +103,220 @@ def test_source_markings_fail_closed() -> None:
     }
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ({"tlp": "clear"}, {"tlp": "red"}, "red"),
+        ({"tlp": "green"}, {}, None),
+        ({}, {"tlp": "amber"}, "amber"),
+        ({"tlp": "clear"}, {"tlp": "green"}, "green"),
+    ],
+)
+def test_feeds_sharing_a_name_take_the_tightest_marking(first, second, expected, reverse) -> None:
+    feeds = [{"name": "Dup", "url": "https://d.example", **extra} for extra in (first, second)]
+    if reverse:
+        feeds.reverse()
+    assert feed_config.source_markings({"rss_feeds": feeds}) == {"Dup": expected}
+
+
+ISC = "https://isc.sans.edu/rssfeed.xml"
+
+
+@pytest.mark.parametrize(
+    ("feed", "fetched_from", "expected"),
+    [
+        ({"url": ISC}, "https://isc.sans.edu", "clear"),
+        ({"url": ISC}, "https://ISC.sans.edu.:443/x", "clear"),
+        ({"url": ISC}, "https://intranet.example", None),
+        ({"url": ISC}, "http://isc.sans.edu", None),
+        ({"url": ISC}, "https://isc.sans.edu:8443", None),
+        ({"url": ISC}, "https://isc.sans.edu.evil.example", None),
+        ({"url": ISC}, "https://isc.sans.edu@evil.example", None),
+        ({"url": ISC}, None, None),
+        ({"url": ISC}, 5, None),
+        ({"url": ISC, "tlp": "green"}, None, "green"),  # declared, not a default
+        ({"url": "https://p.example"}, "https://p.example", None),
+    ],
+)
+def test_default_clear_needs_the_configured_host(feed, fetched_from, expected) -> None:
+    raw = {"source": "SANS", "type": "feed", "fetched_from": fetched_from}
+    markings = feed_config.FetchedMarkings({"rss_feeds": [{"name": "SANS", **feed}]})
+    assert markings.of(raw) == expected
+
+
+def test_a_redirected_twin_of_a_restricted_feed_stays_restricted() -> None:
+    feeds = [{"name": "Dup", "url": ISC}, {"name": "Dup", "url": "https://d.example", "tlp": "red"}]
+    markings = feed_config.FetchedMarkings({"rss_feeds": feeds})
+    assert markings.of({"source": "Dup", "type": "feed", "fetched_from": None}) == "red"
+
+
+@pytest.mark.parametrize(
+    ("source", "kind", "fetched_from", "expected"),
+    [
+        ("NVD", "cve", "https://services.nvd.nist.gov", "clear"),
+        ("NVD", "cve", "https://evil.example", None),
+        ("NVD", "cve", None, None),
+        ("Microsoft", "advisory", "https://api.msrc.microsoft.com", "clear"),
+        ("Microsoft", "advisory", "https://services.nvd.nist.gov", None),
+        ("Cisco", "advisory", "https://sec.cloudapps.cisco.com", "clear"),
+        ("Cisco", "advisory", None, None),
+        ("Other", "advisory", "https://services.nvd.nist.gov", None),
+        ("NVD", "feed", "https://services.nvd.nist.gov", None),
+    ],
+)
+def test_builtin_clear_needs_the_builtin_host(source, kind, fetched_from, expected) -> None:
+    raw = {"source": source, "type": kind, "fetched_from": fetched_from}
+    assert feed_config.FetchedMarkings({}).of(raw) == expected
+
+
+def test_builtin_origins_match_the_aggregator() -> None:
+    code = Path(feed_config.__file__).with_name("feed_aggregator.py").read_text()
+    for name, origin in feed_config.BUILTIN_ORIGINS.items():
+        assert f'"{name}"' in code and f'"{origin}/' in code
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        {"term": "TLP:RED"},
+        {"term": "RED", "scheme": "TLP"},
+        {"term": "x", "label": "TLP:RED"},
+        {"term": "red", "scheme": "https://x.example/tlp"},
+    ],
+)
+def test_category_markings_are_scanned(tag) -> None:
+    raw = {"source": "S", "title": "t", "raw": {"tags": [{"term": "news"}, tag]}}
+    assert pipeline.clean_item(raw, tlp="clear")["tlp"] == "red"
+
+
+@pytest.mark.parametrize("raw", [None, [], "x", {"tags": None}, {"tags": [None, 5, {}]}])
+def test_unusable_categories_are_ignored(raw) -> None:
+    assert pipeline.clean_item({"source": "S", "raw": raw}, tlp="clear")["tlp"] == "clear"
+
+
+@pytest.mark.parametrize(
+    "field", ["title", "description", "source", "published", "severity", "cve_id", "link", "type"]
+)
+def test_every_fetched_field_is_scanned(field) -> None:
+    value = "https://x.example/tlp:red" if field == "link" else "TLP:RED"
+    assert pipeline.clean_item({field: value}, tlp="clear")["tlp"] == "red"
+
+
+@pytest.mark.parametrize("score", [10**400, -(10**400), float("nan"), float("inf"), True, "9"])
+def test_unusable_scores_are_dropped(score) -> None:
+    assert pipeline.clean_item({"cvss_score": score}, tlp="clear")["cvss_score"] is None
+
+
+SECRET = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"
+
+
+@pytest.mark.parametrize(
+    ("field", "column", "limit"),
+    [
+        ("title", "title", 1000),
+        ("description", "description", 100_000),
+        ("source", "source_name", 255),
+        ("published", "published", 128),
+        ("severity", "severity", 32),
+        ("cve_id", "cve_id", 64),
+    ],
+)
+def test_storage_cut_never_splits_a_secret(field, column, limit) -> None:
+    text = "x" * (limit - 11) + " " + SECRET
+    stored = pipeline.clean_item({field: text}, tlp="clear")[column]
+    assert len(stored) <= limit
+    assert "sk-ant" not in stored
+    assert stored.endswith("x [REDACTED]")
+
+
+def test_stored_link_holds_no_credentials() -> None:
+    raw = {"link": "https://u:S3CRET@h.example/a?id=1&token=S3CRET"}
+    assert pipeline.clean_item(raw, tlp="clear")["link"] == (
+        "https://h.example/a?id=1&token=REDACTED"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("# Real\n", "Real"),
+        ("#\n# Second\n", "Second"),
+        ("# \u200b\n\nx", "fallback"),
+        ("# a\u202eb\tc\x00\n", "ab c"),
+        ("# " + "t" * 900, "t" * 500),
+        ("no heading", "fallback"),
+    ],
+)
+def test_title_is_one_visible_line(body, expected) -> None:
+    assert pipeline._title_from_markdown(body, "fallback") == expected
+
+
+def test_title_has_a_last_resort() -> None:
+    assert pipeline._title_from_markdown("x", "\u3164") == "Threat intel report"
+
+
+CONFIG_ERRORS = [
+    ("[]", "top level"),
+    ("null", "top level"),
+    ("{nope", "valid JSON"),
+    ("[" * 100_000, "valid JSON"),
+    ('{"rss_feeds": null}', "rss_feeds"),
+    ('{"rss_feeds": {}}', "rss_feeds"),
+    ('{"rss_feeds": [{}]}', "url"),
+    ('{"rss_feeds": ["x"]}', "entry 1"),
+    ('{"rss_feeds": [null]}', "entry 1"),
+    ('{"rss_feeds": [{"url": 5}]}', "url"),
+    ('{"rss_feeds": [{"url": "https://h", "name": 5}]}', "name"),
+    ('{"rss_feeds": [{"url": "https://h", "name": " "}]}', "name"),
+    ('{"nvd": []}', "nvd"),
+    ('{"nvd": {"days_back": "S3CRET"}}', "days_back"),
+    ('{"nvd": {"days_back": 1e999}}', "days_back"),
+    ('{"nvd": {"days_back": NaN}}', "days_back"),
+    ('{"nvd": {"api_key": 5}}', "api_key"),
+    ('{"vendors": {}}', "vendors"),
+    ('{"vendors": ["x"]}', "vendors"),
+    ('{"vendors": [{"name": 5}]}', "vendors"),
+    ('{"filters": []}', "filters"),
+    ('{"filters": {"keywords": "x"}}', "keywords"),
+    ('{"filters": {"severity": [5]}}', "severity"),
+    ('{"state_file": ""}', "state_file"),
+    ('{"state_file": 5}', "state_file"),
+]
+
+
+@pytest.mark.parametrize(("text", "named"), CONFIG_ERRORS)
+def test_malformed_configuration_is_named(tmp_path: Path, text: str, named: str) -> None:
+    path = tmp_path / "config.json"
+    path.write_text(text)
+    with pytest.raises(pipeline.ThreatIntelError) as excinfo:
+        pipeline.fetch_feeds(config_path=str(path), data_dir=str(tmp_path))
+    assert (excinfo.value.status_code, excinfo.value.reason) == (500, "config_invalid")
+    assert named in excinfo.value.message
+    assert "S3CRET" not in excinfo.value.message
+    assert str(tmp_path) not in excinfo.value.message
+
+
+def test_shipped_configuration_is_valid() -> None:
+    feed_config.load_config(feed_config.PACKAGE_DIR / "config.example.json")
+
+
+def test_saved_json_report_holds_no_link_credentials(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "config.json"
+    path.write_text('{"state_file": "state.json"}')
+    item = {"title": "t", "link": "https://u:S3CRET@h.example/", "raw": {"S3CRET": 1}}
+    monkeypatch.setattr(FeedAggregator, "fetch_rss_feeds", lambda self: [item])
+    pipeline.fetch_feeds(config_path=str(path), data_dir=str(tmp_path))
+    [saved] = tmp_path.glob("feed_report_*.json")
+    assert "S3CRET" not in saved.read_text()
+
+
 def test_title_and_footer_helpers() -> None:
     body = "# CVE-2026-1 — Title\n\n## Executive Summary\n\nHello world.\n\n## Next\n\nx\n"
     assert pipeline._title_from_markdown(body, "fallback") == "CVE-2026-1 — Title"
     assert pipeline._summary_from_markdown(body) == "Hello world."
     with_footer = body + "\nMISTAKES: none\nFRICTION: none\nWISHES: none\n"
-    cleaned = outbound.strip_telemetry_footer(with_footer)
+    cleaned = feed_text.strip_telemetry_footer(with_footer)
     assert "MISTAKES" not in cleaned
 
 

@@ -7,9 +7,11 @@ An ``ApprovedOutbound`` can only be produced by ``cti.services.ai.outbound``:
 * ``approve_feed_research`` / ``approve_feed_writer``, the narrow one-click
   exception for server-fetched feed items (#44).
 
-The gateway refuses content-bearing actions without one.
-``tests/test_approved_outbound_rule.py`` fails if any other module constructs
-``ApprovedOutbound`` or ``FeedResearch``.
+The gateway refuses content-bearing actions without one. Both types carry an
+HMAC over all their other fields, made in ``outbound`` with a key that exists
+only in this process, so an instance built or altered elsewhere is refused at
+runtime. ``tests/test_approved_outbound_rule.py`` also fails if another module
+constructs them; its docstring states what neither check can stop.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ class ApprovedOutbound:
     digest: str
     content: str
     item_refs: tuple[OutboundRef, ...]
+    seal: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,3 +59,4 @@ class FeedResearch:
     #: The item as it was sent; the writer stage refuses a changed item.
     item_fingerprint: str
     text: str = field(repr=False)
+    seal: str = field(repr=False)

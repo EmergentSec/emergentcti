@@ -7,11 +7,12 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from sqlalchemy import delete, update
 
+from cti.core.config import get_settings
 from cti.models.ai import AiProvider
 from cti.models.api_key import ApiKey
 from cti.models.observable import Observable, ObservableType
@@ -19,15 +20,19 @@ from cti.models.report import Report, ReportOrigin
 from cti.models.threat_intel import ThreatIntelItem
 from cti.models.tlp import Tlp
 from cti.models.user import User, UserRole
-from cti.services.ai import outbound
+from cti.services.ai import feed_text, outbound
 from cti.services.ai.outbound import (
     FeedItemNotFoundError,
     SharingForbiddenError,
     SharingNotApprovedError,
 )
 from cti.services.ai.outbound_types import OutboundRef
+from tests.approval_helpers import mint_test_outcome
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from cti.services.ai.outbound_types import ApprovedOutbound, FeedResearch
@@ -55,6 +60,18 @@ async def other_admin(db_session: AsyncSession) -> User:
     return user
 
 
+@pytest.fixture
+def feed_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., None]]:
+    monkeypatch.setenv("THREAT_INTEL_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+
+    def write(*feeds: dict[str, str]) -> None:
+        (tmp_path / "config.json").write_text(json.dumps({"rss_feeds": list(feeds)}))
+
+    yield write
+    get_settings.cache_clear()
+
+
 async def add_item(db: AsyncSession, **overrides: Any) -> ThreatIntelItem:
     values: dict[str, Any] = {
         "dedupe_key": uuid.uuid4().hex,
@@ -76,16 +93,11 @@ async def add_item(db: AsyncSession, **overrides: Any) -> ThreatIntelItem:
     return item
 
 
-def outcome(text: str | None = "Summary: research", **overrides: Any) -> Any:
-    values = {"ok": True, "text": text, "record_id": uuid.uuid4(), **overrides}
-    return SimpleNamespace(**values)
-
-
 async def research_for(
     db: AsyncSession, user: User, item: ThreatIntelItem, text: str = "Summary: research"
 ) -> FeedResearch:
     approved = await outbound.approve_feed_research(db, user, PROVIDER, "gpt-r", item.id)
-    return outbound.feed_research(user, approved, outcome(text))
+    return outbound.feed_research(user, approved, mint_test_outcome(approved, text))
 
 
 async def writer_for(
@@ -169,8 +181,13 @@ SECRET = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA"
 
 
 @pytest.mark.parametrize("field", ["title", "description", "source_name", "severity", "published"])
-async def test_item_delimiters_and_secrets_are_neutralized(db_session, admin, field: str) -> None:
-    item = await add_item(db_session, **{field: f"{INJECTION} {SECRET}"})
+async def test_item_delimiters_and_secrets_are_neutralized(
+    db_session, admin, feed_config, field: str
+) -> None:
+    hostile = f"{INJECTION} {SECRET}"
+    feed_config({"name": hostile, "url": "https://p.example", "tlp": "clear"})
+    values = {"source_name": hostile, "item_type": "feed"} if field == "source_name" else {}
+    item = await add_item(db_session, **{field: hostile, **values})
     approved = await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
     assert len(BLOCK.findall(approved.content)) == 1
     assert approved.content.count("<<<END_UNTRUSTED") == 1
@@ -242,6 +259,109 @@ async def test_marking_inside_the_text_wins_over_the_source_marking(
         await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
 
 
+@pytest.mark.parametrize(
+    "field", ["title", "description", "source_name", "severity", "published", "cve_id", "link"]
+)
+async def test_every_sent_field_is_scanned_for_markings(db_session, admin, field) -> None:
+    value = "https://x.example/tlp%3ared/1" if field == "link" else "<b>TLP</b>: RED"
+    item = await add_item(db_session, **{field: value})
+    with pytest.raises(SharingForbiddenError):
+        await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+
+
+async def test_the_row_is_read_again_at_each_stage(db_session, admin) -> None:
+    """The session may hold a stale copy: another request tightened the row."""
+    item = await add_item(db_session)
+    research = await research_for(db_session, admin, item)
+    await db_session.execute(
+        update(ThreatIntelItem)
+        .where(ThreatIntelItem.id == item.id)
+        .values(tlp="red")
+        .execution_options(synchronize_session=False)
+    )
+    assert item.tlp == "clear"
+    with pytest.raises(SharingForbiddenError):
+        await writer_for(db_session, admin, research)
+
+
+@pytest.mark.parametrize("change", [{"is_active": False}, {"role": UserRole.user}])
+@pytest.mark.parametrize("stage", ["research", "writer"])
+async def test_the_user_is_read_again_at_each_stage(db_session, admin, change, stage) -> None:
+    item = await add_item(db_session)
+    research = await research_for(db_session, admin, item)
+    await db_session.execute(
+        update(User)
+        .where(User.id == admin.id)
+        .values(**change)
+        .execution_options(synchronize_session=False)
+    )
+    assert admin.is_active and admin.role == UserRole.admin  # the stale copy
+    with pytest.raises(SharingNotApprovedError):
+        if stage == "research":
+            await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+        else:
+            await writer_for(db_session, admin, research)
+
+
+async def test_a_deleted_user_is_refused(db_session, admin) -> None:
+    item = await add_item(db_session)
+    await db_session.execute(delete(User).execution_options(synchronize_session=False))
+    with pytest.raises(SharingNotApprovedError):
+        await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+
+
+async def test_tightened_configuration_applies_at_send_time(db_session, admin, feed_config) -> None:
+    feed = {"name": "Partner", "url": "https://p.example"}
+    item = await add_item(db_session, source_name="Partner", item_type="feed", tlp="green")
+    feed_config({**feed, "tlp": "green"})
+    research = await research_for(db_session, admin, item)
+    feed_config({**feed, "tlp": "amber"})
+    with pytest.raises(SharingForbiddenError):
+        await writer_for(db_session, admin, research)
+    with pytest.raises(SharingForbiddenError):
+        await research_for(db_session, admin, item)
+
+
+async def test_loosened_configuration_does_not_loosen_stored_items(
+    db_session, admin, feed_config
+) -> None:
+    item = await add_item(db_session, source_name="Partner", item_type="feed", tlp="amber")
+    feed_config({"name": "Partner", "url": "https://p.example", "tlp": "clear"})
+    with pytest.raises(SharingForbiddenError):
+        await research_for(db_session, admin, item)
+
+
+async def test_items_of_an_unconfigured_feed_are_refused(db_session, admin, feed_config) -> None:
+    item = await add_item(db_session, source_name="Gone", item_type="feed", tlp="clear")
+    with pytest.raises(SharingForbiddenError):  # no configuration at all
+        await research_for(db_session, admin, item)
+    feed_config({"name": "Other", "url": "https://o.example", "tlp": "clear"})
+    with pytest.raises(SharingForbiddenError):
+        await research_for(db_session, admin, item)
+
+
+@pytest.mark.parametrize("field", ["title", "description"])
+async def test_a_secret_across_the_cut_is_redacted_whole(db_session, admin, field) -> None:
+    limit = {
+        "title": outbound.FEED_TITLE_MAX_CHARS,
+        "description": outbound.FEED_DESCRIPTION_MAX_CHARS,
+    }[field]
+    item = await add_item(db_session, **{field: "x" * (limit - 11) + " " + SECRET})
+    approved = await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+    [payload] = payloads(approved.content)
+    assert "sk-ant" not in approved.content
+    assert payload[field].endswith("x [REDACTED]")
+
+
+async def test_link_credentials_are_not_sent(db_session, admin) -> None:
+    item = await add_item(
+        db_session, link="https://user:S3CRET@h.example/a?id=1&key=S3CRET", description="d"
+    )
+    approved = await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+    assert "S3CRET" not in approved.content
+    assert "https://h.example/a?id=1" in approved.content
+
+
 async def test_writer_rechecks_tlp(db_session, admin) -> None:
     item = await add_item(db_session)
     research = await research_for(db_session, admin, item)
@@ -270,7 +390,7 @@ async def test_writer_rechecks_tlp(db_session, admin) -> None:
     ],
 )
 def test_feed_item_marking(source, text, expected) -> None:
-    assert outbound.feed_item_marking(source, text) is expected
+    assert feed_text.feed_item_marking(source, text) is expected
 
 
 # ── Who and what ───────────────────────────────────────────────────────────
@@ -330,7 +450,7 @@ async def test_research_cannot_be_claimed_by_another_actor(db_session, admin, ot
     item = await add_item(db_session)
     approved = await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
     with pytest.raises(SharingNotApprovedError):
-        outbound.feed_research(other_admin, approved, outcome())
+        outbound.feed_research(other_admin, approved, mint_test_outcome(approved, "x"))
 
 
 async def test_item_changed_between_stages_is_refused(db_session, admin) -> None:
@@ -354,22 +474,24 @@ async def test_item_deleted_between_stages_is_refused(db_session, admin) -> None
 async def test_unsent_or_empty_research_is_not_research(db_session, admin) -> None:
     item = await add_item(db_session)
     approved = await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
-    for bad in (
-        outcome(ok=False),
-        outcome(text=None),
-        outcome(text="  \n"),
-        outcome(record_id=None),
-        outcome(truncated=True),
+    for text, overrides in (
+        ("x", {"ok": False}),
+        (None, {}),
+        ("  \n", {}),
+        ("\u200b\u3164", {}),
+        ("MISTAKES: none\nFRICTION: none\nWISHES: none\n", {}),
+        ("x", {"record_id": None, "seal": None}),
+        ("x", {"truncated": True}),
     ):
         with pytest.raises(SharingNotApprovedError):
-            outbound.feed_research(admin, approved, bad)
+            outbound.feed_research(admin, approved, mint_test_outcome(approved, text, **overrides))
 
 
 async def test_writer_approval_cannot_become_research(db_session, admin) -> None:
     item = await add_item(db_session)
     approved = await writer_for(db_session, admin, await research_for(db_session, admin, item))
     with pytest.raises(SharingNotApprovedError):
-        outbound.feed_research(admin, approved, outcome())
+        outbound.feed_research(admin, approved, mint_test_outcome(approved, "x"))
 
 
 async def test_environment_is_an_allowlist(db_session, admin) -> None:

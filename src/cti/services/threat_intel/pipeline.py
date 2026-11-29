@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import math
 import re
@@ -20,9 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
-import anyio
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
@@ -34,13 +31,20 @@ from cti.models.tlp import Tlp
 from cti.schemas.ai import AiModelRole
 from cti.schemas.report import ReportCreate
 from cti.services import ai_settings_service, audit, report_service
-from cti.services.ai import gateway, outbound
+from cti.services.ai import feed_text, gateway, outbound
 from cti.services.threat_intel.feed_aggregator import FeedAggregator, FeedAggregatorError
+from cti.services.threat_intel.feed_config import (
+    FeedConfigError,
+    FetchedMarkings,
+    load_config,
+    source_label,
+    storable,
+)
 from cti.services.tlp import hide_red_for, not_red_clause
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,15 +56,12 @@ logger = logging.getLogger(__name__)
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _SKILLS_DIR = _PACKAGE_DIR / "skills"
-_TITLE_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
+_TITLE_RE = re.compile(r"^#[ \t]+(.+)$", re.MULTILINE)
 
 #: One fetch at a time: the aggregator rewrites its whole state file. Held from
 #: before the worker thread starts until the state is saved. Process-local,
 #: which is enough for the single gunicorn worker the image runs.
 _FETCH_GUARD = threading.Lock()
-
-#: Sources whose URLs are fixed in code and public.
-_BUILTIN_ITEM_TYPES = frozenset({"cve", "advisory"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,16 +96,6 @@ class ProviderFailureError(Exception):
     def __init__(self, error: AiError) -> None:
         super().__init__(error.category.value)
         self.error = error
-
-
-class _DeferredStateAggregator(FeedAggregator):
-    """Leaves the state file alone until the caller has stored the items."""
-
-    def _save_state(self) -> None:
-        return None
-
-    def commit_state(self) -> None:
-        super()._save_state()  # type: ignore[no-untyped-call]
 
 
 def list_skills() -> list[dict[str, str]]:
@@ -162,51 +153,51 @@ def resolve_paths(
 
 
 def safe_source_url(value: object) -> str | None:
-    """An absolute http(s) URL fit to store on an item or Report, else ``None``."""
-    return outbound.safe_http_url(value)
+    """A credential-free absolute http(s) URL fit to store, else ``None``."""
+    return feed_text.safe_http_url(value)
 
 
-def _text(value: object, limit: int | None = None) -> str:
-    """Storable text: PostgreSQL rejects NUL and lone surrogates."""
-    if not isinstance(value, str):
-        return ""
-    cleaned = value.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
-    return cleaned if limit is None else cleaned[:limit]
+def _score(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        score = float(value)
+    except OverflowError:  # An integer too large for a float.
+        return None
+    return score if math.isfinite(score) else None
 
 
-def _source_label(value: object) -> str:
-    """The feed's name. An unnamed feed is its URL: keep only the host, since a
-    private feed's URL may carry a token."""
-    label = _text(value, 2048)
-    if "://" in label:
-        try:
-            label = urlsplit(label).hostname or "feed"
-        except ValueError:
-            label = "feed"
-    return label[:255] or "feed"
+def _categories(raw: Mapping[str, Any]) -> list[str]:
+    """RSS categories. They are not stored or sent, but may carry the marking."""
+    entry = raw.get("raw")
+    tags = entry.get("tags") if isinstance(entry, dict) else None
+    texts: list[str] = []
+    for tag in tags if isinstance(tags, list) else ():
+        if isinstance(tag, dict):
+            scheme, term, label = (storable(tag.get(key)) for key in ("scheme", "term", "label"))
+            # <category domain="TLP">RED</category> splits the marking.
+            texts.extend((f"{scheme}: {term}", label))
+    return texts
 
 
-def clean_item(raw: dict[str, Any], *, tlp: str | None) -> dict[str, Any]:
+def clean_item(raw: Mapping[str, Any], *, tlp: str | None) -> dict[str, Any]:
     """Column values for one aggregator item: typed, bounded and marked."""
-    cve_id = _text(raw.get("cve_id"), 64) or None
-    raw_score = raw.get("cvss_score")
-    score: float | None = None
-    if isinstance(raw_score, int | float) and not isinstance(raw_score, bool):
-        score = float(raw_score) if math.isfinite(raw_score) else None
+    cve_id = storable(raw.get("cve_id"), 64) or None
     item: dict[str, Any] = {
-        "source_name": _source_label(raw.get("source")),
-        "item_type": _text(raw.get("type"), 32) or "feed",
+        "source_name": source_label(raw.get("source")),
+        "item_type": storable(raw.get("type"), 32) or "feed",
         "cve_id": cve_id,
-        "title": _text(raw.get("title"), 1000).strip() or cve_id or "Untitled",
+        "title": storable(raw.get("title"), 1000).strip() or cve_id or "Untitled",
         "link": safe_source_url(raw.get("link")),
-        "description": _text(raw.get("description"), 100_000),
-        "severity": _text(raw.get("severity"), 32) or None,
-        "cvss_score": score,
-        "published": _text(raw.get("published"), 128) or None,
+        "description": storable(raw.get("description"), 100_000),
+        "severity": storable(raw.get("severity"), 32) or None,
+        "cvss_score": _score(raw.get("cvss_score")),
+        "published": storable(raw.get("published"), 128) or None,
     }
     # The whole text is scanned, not only what is stored or sent.
-    marking = outbound.feed_item_marking(
-        tlp, _text(raw.get("title")), _text(raw.get("description")), item["source_name"]
+    scanned = ("source", "type", "cve_id", "title", "link", "description", "severity", "published")
+    marking = feed_text.feed_item_marking(
+        tlp, *(storable(raw.get(key)) for key in scanned), *_categories(raw)
     )
     item["tlp"] = marking.value if marking is not None else None
     identity = "\0".join(
@@ -216,62 +207,40 @@ def clean_item(raw: dict[str, Any], *, tlp: str | None) -> dict[str, Any]:
     return item
 
 
-def _shipped_feed_urls() -> frozenset[str]:
-    example = json.loads((_PACKAGE_DIR / "config.example.json").read_text(encoding="utf-8"))
-    return frozenset(feed["url"] for feed in example["rss_feeds"])
-
-
-def source_markings(config: dict[str, Any]) -> dict[str, str | None]:
-    """Marking of each configured RSS feed, by the name the aggregator reports.
-
-    An explicit valid ``"tlp"`` in the feed's config wins. Otherwise only the
-    public feeds shipped with the application are TLP:CLEAR, matched by URL;
-    any other feed is Unspecified, which ``EXTERNAL_AI`` refuses. Feeds sharing
-    a name take the most restrictive marking.
-    """
-    shipped = _shipped_feed_urls()
-    markings: dict[str, str | None] = {}
-    for feed in config.get("rss_feeds", []):
-        url = feed.get("url")
-        name = feed.get("name", url)
-        if "tlp" in feed:
-            own: str | None = str(feed["tlp"]).strip().lower()
-            if own not in {marking.value for marking in Tlp}:
-                own = None
-        else:
-            own = Tlp.CLEAR.value if url in shipped else None
-        if name in markings:
-            # An Unspecified twin must not be hidden by a CLEAR one.
-            pair = outbound.feed_item_marking(
-                markings[name], f"TLP:{own}" if own is not None else "TLP:unspecified"
-            )
-            own = pair.value if pair is not None else None
-        markings[name] = own
-    return markings
-
-
 def fetch_feeds(
     *,
     config_path: str | None = None,
     data_dir: str | None = None,
 ) -> FeedFetchResult:
     """Blocking: run it through :func:`collect_feeds`, never on the event loop."""
-    config, data = resolve_paths(config_path=config_path, data_dir=data_dir)
     try:
+        config, data = resolve_paths(config_path=config_path, data_dir=data_dir)
+        load_config(config)
         # Keep state next to the config by default.
-        aggregator = _DeferredStateAggregator(str(config))
+        aggregator = FeedAggregator(str(config))
         # Prefer writing state under the data dir when the config uses a relative path.
         state_name = Path(aggregator.state_file).name
         aggregator.state_file = data / state_name
         aggregator.state = aggregator._load_state()
 
-        report = aggregator.aggregate()
-        # Drop bulky raw blobs.
-        raw_items = [
-            {k: v for k, v in item.items() if k != "raw"} for item in report.get("items", [])
-        ]
+        report = aggregator.aggregate(save_state=False)
+        raw_items = report.get("items", [])
         json_out = data / f"feed_report_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}.json"
-        aggregator.save_json_report({**report, "items": raw_items}, str(json_out))
+        # Drop bulky raw blobs.
+        saved = [
+            {
+                **{key: value for key, value in item.items() if key != "raw"},
+                "link": safe_source_url(item.get("link")),
+            }
+            for item in raw_items
+        ]
+        aggregator.save_json_report({**report, "items": saved}, str(json_out))
+    except FeedConfigError as exc:
+        # Names the key at fault, never a value or a path.
+        logger.error("Threat-intel feed configuration is unusable: %s", exc)
+        raise ThreatIntelError(
+            500, f"The threat-intel feed configuration is invalid: {exc}.", "config_invalid"
+        ) from None
     except FeedAggregatorError as exc:
         logger.error("Threat-intel feed configuration is unusable: %s", exc)
         raise ThreatIntelError(
@@ -286,15 +255,12 @@ def fetch_feeds(
             "io_error",
         ) from exc
 
-    markings = source_markings(aggregator.config)
+    markings = FetchedMarkings(aggregator.config)
     items: dict[str, dict[str, Any]] = {}
     for raw in raw_items:
-        if raw.get("type") in _BUILTIN_ITEM_TYPES:
-            marking: str | None = Tlp.CLEAR.value
-        else:
-            marking = markings.get(str(raw.get("source")))
-        item = clean_item(raw, tlp=marking)
-        items.setdefault(item["dedupe_key"], item)
+        item = clean_item(raw, tlp=markings.of(raw))
+        twin = items.setdefault(item["dedupe_key"], item)
+        twin["tlp"] = _tighter(twin["tlp"], item["tlp"])
 
     return FeedFetchResult(
         timestamp=str(report.get("timestamp", "")),
@@ -302,6 +268,13 @@ def fetch_feeds(
         items=list(items.values()),
         commit_state=aggregator.commit_state,
     )
+
+
+def _tighter(first: str | None, second: str | None) -> str | None:
+    marking = feed_text.tightest(
+        feed_text.feed_item_marking(first), feed_text.feed_item_marking(second)
+    )
+    return None if marking is None else marking.value
 
 
 @asynccontextmanager
@@ -352,7 +325,8 @@ async def store_items(
             row = ThreatIntelItem(**item)
             db.add(row)
         else:
-            for name, value in item.items():
+            # A refetch may tighten a marking, never loosen it.
+            for name, value in {**item, "tlp": _tighter(row.tlp, item["tlp"])}.items():
                 setattr(row, name, value)
             row.fetched_at = datetime.now(UTC)
         rows.append(row)
@@ -412,9 +386,13 @@ async def list_items(
 
 
 def _title_from_markdown(content: str, fallback: str) -> str:
+    """One line of visible text: the first level-one heading, or ``fallback``."""
     match = _TITLE_RE.search(content)
-    title = match.group(1).strip() if match else ""
-    return (title or fallback)[:500]
+    for candidate in (match.group(1) if match else "", fallback, "Threat intel report"):
+        title = " ".join(feed_text.strip_invisible(candidate).split())[:500].strip()
+        if feed_text.answer_text(title):
+            return title
+    raise AssertionError("unreachable: the last candidate is readable")
 
 
 def _summary_from_markdown(content: str) -> str | None:
@@ -454,13 +432,12 @@ async def _dispatch(
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
         raise
     except BaseException:
-        with anyio.CancelScope(shield=True):
-            await request.finish_unexpected()
+        await request.finish_unexpected()
         raise
     if outcome.error is not None:
         await request.finish(outcome.error.category.value)
         raise ProviderFailureError(outcome.error)
-    if getattr(outcome, "truncated", False):
+    if outcome.truncated:
         await request.finish("output_truncated")
         raise ThreatIntelError(
             502,
@@ -468,7 +445,7 @@ async def _dispatch(
             "saved. Raise max_output_tokens in the AI usage policy and try again.",
             "output_truncated",
         )
-    if not outcome.ok or not outcome.text or not outcome.text.strip():
+    if not outcome.ok or not feed_text.answer_text(outcome.text):
         await request.finish("empty_output")
         raise ThreatIntelError(
             502, "The model returned no text, so no report was saved.", "empty_output"
@@ -555,7 +532,7 @@ async def generate_report(
         db_factory=factory,
     )
 
-    body = _text(outbound.strip_telemetry_footer(writer_outcome.text or ""))
+    body = storable(feed_text.answer_text(writer_outcome.text))
     item = await db.get(ThreatIntelItem, item_id)
     now = datetime.now(UTC).replace(tzinfo=None)
     try:
