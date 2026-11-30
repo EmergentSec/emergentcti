@@ -387,7 +387,7 @@ def test_worker_needs_no_writable_directory() -> None:
         ("print('{}'); print('{\"end\": 2}')", "FeedParseOutputError"),
         ("print('{\"end\": 0}'); print('{}')", "FeedParseOutputError"),
         ("print('{\"end\": 0}', end='')", "FeedParseOutputError"),
-        ("print('{\"end\": true}')", "FeedParseOutputError"),
+        ("print('{}'); print('{\"end\": true}')", "FeedParseOutputError"),
         (r"import sys; sys.stdout.buffer.write(b'{\"title\":\"\xff\"}\n{\"end\":1}\n')",
          "FeedParseOutputError"),
         ("print('9' * 5000); print('{\"end\": 1}')", "FeedParseOutputError"),
@@ -586,10 +586,19 @@ def test_no_orphan_when_the_process_ends(ending: str) -> None:
     wait_until(gone)
 
 
-def test_worker_kills_itself_if_nobody_else_does(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        "pass",
+        "signal.signal(signal.SIGALRM, signal.SIG_IGN)",
+        "signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])",
+    ],
+    ids=["default", "ignored", "blocked"],
+)
+def test_worker_kills_itself_if_nobody_else_does(inherited: str) -> None:
     """The kernel's alarm, which a regex holding the interpreter cannot delay."""
     code = (
-        "import importlib.util, re\n"
+        f"import importlib.util, re, signal\n{inherited}\n"
         f"spec = importlib.util.spec_from_file_location('w', {str(feed_sandbox.WORKER_PATH)!r})\n"
         "w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)\n"
         "w.ALARM_SECONDS = 1\nw.restrict()\nre.match('(a+)+$', 'a' * 60 + 'b')\n"
