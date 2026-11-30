@@ -6,12 +6,14 @@ import hashlib
 import secrets
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
+from functools import lru_cache
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from cti.core.database import get_db
 from cti.models import Base
@@ -35,14 +37,44 @@ def _register_sqlite_greatest(dbapi_connection, connection_record):
     )
 
 
+@lru_cache(maxsize=1)
+def _schema_scripts() -> tuple[str, str]:
+    """The SQL of ``create_all`` and ``drop_all``, rendered once.
+
+    Rendering it, and looking up every table first, took most of a short test's
+    time. Each test still gets new tables.
+    """
+    dialect = engine.dialect
+    tables = Base.metadata.sorted_tables
+    create: list[str] = []
+    for table in tables:
+        create.append(str(CreateTable(table).compile(dialect=dialect)))
+        create.extend(
+            str(CreateIndex(index).compile(dialect=dialect))
+            for index in sorted(table.indexes, key=lambda index: str(index.name))
+        )
+    drop = [
+        f"DROP TABLE IF EXISTS {dialect.identifier_preparer.format_table(table)}"
+        for table in reversed(tables)
+    ]
+    return ";\n".join(create), ";\n".join(drop)
+
+
+async def _run_script(script: str) -> None:
+    async with engine.connect() as connection:
+        raw = await connection.get_raw_connection()
+        driver = raw.driver_connection
+        assert driver is not None
+        await driver.executescript(script)
+
+
 @pytest.fixture(autouse=True)
 async def setup_db() -> AsyncGenerator[None, None]:
     """Create all tables before each test, drop after."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    create, drop = _schema_scripts()
+    await _run_script(create)
     yield
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+    await _run_script(drop)
 
 
 @pytest.fixture
