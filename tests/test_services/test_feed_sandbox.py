@@ -606,7 +606,7 @@ def test_waiting_for_the_one_slot_is_bounded(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.parametrize("ending", ["exit", "SIGKILL", "SIGTERM"])
 def test_no_orphan_when_the_process_ends(ending: str) -> None:
-    code = f"""
+    code = """
         import sys, threading, time, os
         from cti.services.threat_intel import feed_sandbox
         document = (b'<rss><channel><item><description>&lt;p style="' + b" " * 400_000
@@ -615,29 +615,35 @@ def test_no_orphan_when_the_process_ends(ending: str) -> None:
         me = os.getpid()
         while True:
             kids = [p for p in os.listdir("/proc") if p.isdigit() and p != str(me)
-                    and os.path.exists(f"/proc/{{p}}/stat")
-                    and open(f"/proc/{{p}}/stat").read().rpartition(")")[2].split()[1] == str(me)]
-            if kids and b"_feed_parse_worker" in open(f"/proc/{{kids[0]}}/cmdline", "rb").read():
+                    and os.path.exists(f"/proc/{p}/stat")
+                    and open(f"/proc/{p}/stat").read().rpartition(")")[2].split()[1] == str(me)]
+            if kids and b"_feed_parse_worker" in open(f"/proc/{kids[0]}/cmdline", "rb").read():
                 break
             time.sleep(0.05)
         time.sleep(1.5)
         print(kids[0], flush=True)
-        if {ending == "exit"}: sys.exit(0)
-        time.sleep(60)
+        sys.stdin.readline()  # Until the test has looked at the child: exiting kills it.
     """
     parent = subprocess.Popen(
-        [sys.executable, "-c", textwrap.dedent(code)], stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", textwrap.dedent(code)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
-        assert parent.stdout is not None
+        assert parent.stdin is not None and parent.stdout is not None
         pid = int(parent.stdout.readline())
         assert b"_feed_parse_worker" in Path(f"/proc/{pid}/cmdline").read_bytes()
-        if ending != "exit":
+        if ending == "exit":
+            parent.stdin.write("\n")
+            parent.stdin.flush()
+        else:
             parent.send_signal(getattr(signal, ending))
         parent.wait(10)
     finally:
         parent.kill()
         parent.wait()
+        parent.stdin.close()
         parent.stdout.close()
 
     def gone() -> bool:
