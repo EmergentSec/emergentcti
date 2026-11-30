@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
+from functools import lru_cache
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -46,6 +47,7 @@ _IGNORABLE_RANGES = (
 )
 
 
+@lru_cache(maxsize=4096)
 def _is_hidden(character: str) -> bool:
     if character in "\n\t":
         return False
@@ -143,13 +145,15 @@ _MARKINGS: Mapping[str, Tlp] = {
     "amber": Tlp.AMBER,
     "red": Tlp.RED,
 }
-#: Any TLP mention: the label, with a version, spelled out, or spaced; also a
-#: label running straight into a marking, whatever it is glued to.
+#: Any TLP mention: ``tlp`` starting a word (whatever follows it), ending one or
+#: running into a marking; spelled out; or its letters alone, up to three
+#: characters apart (but not the end of "isn't L.P.").
 _MENTION = re.compile(
-    r"tlps?(?:v?\d{1,2})?(?![a-z0-9])"
+    r"(?<![a-z])tlp"
+    r"|tlps?(?:v?\d{1,2})?(?![a-z0-9])"
     r"|tlp[sv]?[^a-z]{0,12}(?:white|clear|green|amber|red)"
     r"|traffic[^a-z0-9]{0,4}light[^a-z0-9]{0,4}protocol"
-    r"|(?<![a-z0-9])t[^a-z0-9]l[^a-z0-9]p(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?<![a-z]['\u2019])t[^a-z0-9]{1,3}l[^a-z0-9]{1,3}p(?![a-z0-9])"
 )
 #: The only text with a mention that may be shared: the statement, alone.
 _MARK = r"tlp(?: ?: ?| |-)(?:white|clear|green)"
@@ -159,6 +163,12 @@ _MARKING_WORD = re.compile(r"(?<![a-z])(?:white|clear|green|red|strict|amber(?:s
 _TIGHTER = re.compile(r"(?:(?<![a-z])|(?<=tlp))(?:(amber)[^a-z0-9]{0,3}strict|amber|red)(?![a-z])")
 #: How far around a mention a tighter marking belongs to it.
 _NEAR_BEFORE, _NEAR_AFTER = 12, 80
+
+#: Numeric entities, and named ones that are closed.
+_CLEAN_ENTITY = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]*;)")
+#: Escapes nested deeper than this, or in more combinations, are not judged.
+_MAX_DECODING_ROUNDS = 6
+_MAX_DECODINGS = 64
 
 #: Restrictiveness. Unspecified (``None``) outranks GREEN: it is never sent out.
 _UNSPECIFIED_RANK = 2 * TLP_RANK[Tlp.GREEN] + 1
@@ -173,21 +183,46 @@ def tightest(*markings: Tlp | None) -> Tlp | None:
     return max(markings, key=_restrictiveness)
 
 
-def _readings(value: str) -> set[str]:
-    """Normalized ``value``: with and without percent- and entity-decoding and markup.
+def _clean_entities(value: str) -> str:
+    """Decode only entities that cannot take a letter of the text with them."""
+    return _CLEAN_ENTITY.sub(lambda m: html.unescape(m.group().rstrip(";") + ";"), value)
 
-    Decoding can also hide: in ``&LTLP`` it reads ``&LT`` and leaves ``<LP``.
+
+def _foldings(value: str) -> str:
+    """NFKD without hidden characters and marks, which could split an escape."""
+    text = unicodedata.normalize("NFKD", value)
+    return _without(
+        text, (c for c in set(text) if unicodedata.category(c)[0] == "M" or _is_hidden(c))
+    )
+
+
+def _readings(value: str) -> set[str] | None:
+    """Every way to read ``value``; ``None`` if it has too many.
+
+    Percent escapes and entities are decoded in any order until nothing changes,
+    and each step is a reading of its own, so decoding can add a mention but
+    never remove one (in ``&LTLP``, HTML reads ``&LT`` and leaves ``<LP``). Each
+    reading also counts without markup.
     """
-    variants = {value, unquote(value)} if "%" in value else {value}
-    folded = {unicodedata.normalize("NFKD", variant) for variant in variants}
-    folded |= {_unescape(unicodedata.normalize("NFKD", _unescape(v))) for v in variants}
+    decoded = {_foldings(value)}
+    latest = decoded
+    for _ in range(_MAX_DECODING_ROUNDS):
+        latest = {
+            _foldings(decode(text))
+            for text in latest
+            if "%" in text or "&" in text
+            for decode in (unquote, _clean_entities, html.unescape)
+        } - decoded
+        decoded |= latest
+        if not latest:
+            break
+        if len(decoded) > _MAX_DECODINGS:
+            return None
+    else:
+        return None
     readings: set[str] = set()
-    for text in folded:
-        text = text.translate(_LOOK_ALIKES).casefold().translate(_LOOK_ALIKES)
-        text = _without(
-            text,
-            (c for c in set(text) if unicodedata.category(c)[0] == "M" or _is_hidden(c)),
-        )
+    for text in decoded:
+        text = _foldings(text.translate(_LOOK_ALIKES).casefold()).translate(_LOOK_ALIKES)
         readings |= {text, _without_markup(text)}
     return readings
 
@@ -209,6 +244,9 @@ def feed_item_marking(source: str | None, *texts: str | None) -> Tlp | None:
     stated = marking_word = False
     for text in texts:
         readings = _readings(text) if text else set()
+        if readings is None:
+            inputs.append(None)
+            continue
         if any(map(_STATEMENT.fullmatch, readings)):
             stated = True
             inputs.append(Tlp.GREEN if any("green" in r for r in readings) else Tlp.CLEAR)
