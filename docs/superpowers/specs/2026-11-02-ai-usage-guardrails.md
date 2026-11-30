@@ -26,7 +26,7 @@ must deviate, ask the coordinator first.
   the UI shows "Unknown". Totals carry `*_unknown_requests` counts beside sums of known values.
 - **Provider-reported vs estimated.** Token counts come only from the provider response
   (`usage_source: "provider_reported" | "unknown"`). Cost is always a local estimate from
-  admin-entered pricing (`cost_source: "estimated" | "unknown"`). The provider never reports cost.
+  the effective price, below (`cost_source: "estimated" | "unknown"`). The provider never reports cost.
 - **Not a hard monetary cap.** Budgets are local operational guardrails. Provider-side billing
   limits are the real safeguard. The API exposes `guarantee: "local_estimate_only"` on the policy,
   and the UI and README must say so.
@@ -47,8 +47,7 @@ must deviate, ask the coordinator first.
 | updated_at | timestamp | now |
 
 `ai_model_pricing`: PK (provider, model); input_usd_per_mtok and output_usd_per_mtok are
-Numeric(12,6), >= 0; updated_at. Pricing is admin-entered only. No built-in price table ships.
-One exception (#44): the price of one Anthropic web search, a dated constant in the gateway.
+Numeric(12,6), >= 0; updated_at. The rows are admin-entered prices only; see "Default prices".
 
 `ai_usage_records`:
 - id uuid PK; actor_user_id nullable FK users (SET NULL); actor_label String (copied, as audit does)
@@ -76,6 +75,36 @@ stops counting toward concurrency but still counts its `reserved_usd` toward spe
 The usage API shows it as status `reserved` with `stale: true`. The age counts from admission,
 so a live request must be done within it: 20 s before dispatch + the longest dispatch (300 s) +
 5 s grace + 30 s to settle is 355 s, below 360 s (a test pins the sum).
+
+## Default prices (#44; replaces "no built-in price table")
+
+`cti/services/ai/pricing_catalog.py` holds each provider's standard API price per exact model id, with the
+official page and the date it was read. **Effective price** = the admin's row, else the catalog, else none
+(unpriced). Defaults are never written to `ai_model_pricing`, so a catalog update applies at once and deleting
+an admin row returns to the default. Reservation, settlement, budget, unpriced policy and preview use the effective
+price. Costs stay local estimates, not invoices. Existing records are not rewritten.
+
+- **Ids**: exact ids, documented aliases and dated snapshots; no prefix matching. A price that could not be verified
+  is left out: retired and preview models, models the chat endpoint does not serve, trusted-access and promotional
+  ones, `gpt-4o` snapshots other than the default, and `gpt-5.6-sol` (promotion ends 2026-11-30, later price not
+  published). The web search fee stays a dated constant in the gateway.
+- **OpenRouter is unpriced.** Its models API reports "the top provider" while routing may choose another, with
+  conditional overrides by prompt size and time of day, so a default could understate.
+- **Never understating.** Long-context tiers (Claude Haiku 5.5 over 100,000 prompt tokens, OpenAI over 272,000, xAI
+  from 200,000) price the whole request, by the reservation's input bound and then by the reported input. A research
+  loop's summed input is compared, so the high tier may be used early, never late. OpenAI bills automatic cache writes
+  at 1.25x from GPT-5.6 on and Chat Completions does not document the split, so all input of those models is
+  estimated at that rate. Anthropic cache reads are estimated at the full input price and writes at 1.25x
+  (5 minutes) or 2x (1 hour, or unknown). Cache reads are cheaper everywhere, so estimates run high when
+  a provider caches. Thinking is output: Anthropic and OpenAI include it; xAI reports it outside
+  `completion_tokens`, so total minus prompt is used, and its output cap does not cover reasoning, so its
+  reservation adds 32,000 output tokens and is an **allowance**. Regional, fast, batch and negotiated prices are
+  not modelled. An admin price is flat: two numbers, no tiers; the Anthropic cache-write factors still apply.
+- **API**: `GET /pricing` lists admin rows, the selected models and the listed models of configured providers:
+  `{provider, model, source: "admin"|"default"|"none", input_usd_per_mtok|null, output_usd_per_mtok|null,
+  updated_at|null, as_of|null, source_url|null, long_context: {above_tokens, input_usd_per_mtok,
+  output_usd_per_mtok}|null, estimate_input_usd_per_mtok|null, in_use}`. The last price is set when estimates use
+  another input price. The inference preview adds `pricing_source`.
 
 ## T1: the gateway (`cti/services/ai/gateway.py`)
 

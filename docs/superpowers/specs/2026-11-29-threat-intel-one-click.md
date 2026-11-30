@@ -219,7 +219,7 @@ non-blank lines, `MISTAKES:`, `FRICTION:`, `WISHES:` in that order, one line eac
 The audit writes run in tasks that outlive the caller, so no cancellation
 (repeated, or during either write) leaves `initiated` without a terminal event.
 Only the death of the process can. A saved report records
-`threat_intel.generate_report`. Titles are model output and are not recorded.
+`threat_intel.generate_report` with the overall `kev` status. Titles are model output and are not recorded.
 
 ## API (admin, under `/api/v1/threat-intel`)
 
@@ -328,7 +328,7 @@ them) + `max_output_tokens` + 5 × $0.01. This is an **allowance, not a bound**:
 documented cap, and PDFs ignore `max_content_tokens` [WF]. Settled cost = reported tokens (cache reads
 and writes counted as input, so possibly a little low) + `usage.server_tool_use.web_search_requests` ×
 $0.01; if that count is missing, cost is unknown and the reservation stands. The fee is a dated constant,
-the one exception to "no built-in prices". The UI says it is an allowance. Unpriced models: blocked, or permitted with unknown cost, as now.
+beside the default prices (guardrails spec). The UI says it is an allowance. Unpriced models: blocked, or permitted with unknown cost, as now.
 
 **Approval.** `ApprovedOutbound` gets `web_tools: bool`, in the digest and the seal, set only by
 `approve_feed_research`. The gateway passes tools only for `threat_research` with a sealed `true`; it
@@ -347,6 +347,27 @@ point, and any list would miss some. Research text stays delimited, redacted and
 carry TLP banners: the skill says never quote banners, headers or footers, and not to open pages on
 sharing markings. A trip is still `sharing_forbidden`, with `reason: "research_marking"` in the body, shown as "The research text mentions a sharing
 marking, so no report was made. Generating again may work."
+
+**KEV.** The app checks CISA's Known Exploited Vulnerabilities catalog itself
+(`cti/services/threat_intel/kev.py`). CISA sees one catalog download and no item data.
+
+- Source: the fixed JSON URL on www.cisa.gov, through the feed fetcher's bounds (8 MiB; 1.9 MB on 2026-11-30; identity
+  encoding, redirect and address checks), 5 s, and only if www.cisa.gov over https answered last. Parsed off the event
+  loop. Accepted only whole: every entry has a valid id and dates, `count` matches, and there are at least 1,000
+  entries (1,808 on 2026-11-30), so a cut catalog cannot say "not listed". Only the id, two dates, the ransomware
+  flag, version and release time are kept; names and notes are not.
+- Cache: memory and `kev_catalog.json` in the data directory (existing volume, public data that can be fetched again,
+  so not a table). Refreshed when 4 h old at generation time; a failure is not retried for 60 s. Usable for **48 h**
+  after its download; after that the answer is "not checked". A failed download never blocks a report.
+- Ids: the item's CVE field, then title, then description; at most 10, the rest counted as `omitted`. No CVE: no
+  lookup, and the card says "No CVE in this item".
+- Result per id: `listed` (date added, due date, ransomware use), `not_listed` or `not_checked`, with catalog version,
+  release and download time. The download happens before the approval; `approve_feed_research` computes the
+  result itself, so no caller supplies it, and puts it before the untrusted data in a block whose marker is
+  neutralized in all untrusted text. It is part of the sealed content; `feed_research` reads it back from
+  there, so the writer and the report get the same result. The skills say to use exactly it for KEV.
+- Report: `ai_kev` (migration 016), with the write boundaries of `ai_sources`. The card shows it and is
+  authoritative; the text is the model's. Audit: `threat_intel.generate_report` adds the overall status only.
 
 **Audit.** `ai.request` adds `web_tools: true` (initiated and terminal), `searches` and `fetches` (terminal,
 counted from result blocks). Never queries, URLs or text.
