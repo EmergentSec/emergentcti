@@ -1,6 +1,7 @@
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import type { ContentFormat } from '@/types/report'
+import { remarkTables } from '@/lib/remarkTables'
 import { cn } from '@/lib/utils'
 
 export const reportMarkdownComponents: Components = {
@@ -149,6 +150,48 @@ export const reportMarkdownComponents: Components = {
   ),
 }
 
+const REMARK_PLUGINS = [remarkTables]
+
+const FRONTMATTER_LINE = /^(?:[\w-]+:(?:\s.*)?|\s+\S.*|\s*- .*)$/
+
+/** YAML metadata at the very start, which Markdown would read as a divider and prose. */
+function splitFrontmatter(content: string): [metadata: string | null, body: string] {
+  const lines = content.split(/\r?\n/)
+  if (lines[0].trimEnd() !== '---') return [null, content]
+  const end = lines.findIndex((line, i) => i > 0 && line.trimEnd() === '---')
+  if (end < 2 || !lines.slice(1, end).every((line) => FRONTMATTER_LINE.test(line))) {
+    return [null, content]
+  }
+  return [lines.slice(1, end).join('\n'), lines.slice(end + 1).join('\n')]
+}
+
+const INLINE_ELEMENTS = ['p', 'em', 'strong', 'code']
+
+const summaryComponents: Components = {
+  p: ({ node: _node, ...props }) => <span {...props} />,
+  code: reportMarkdownComponents.code,
+}
+
+/** Generated summaries are Markdown on one line; hand-written ones are plain text. */
+export function ReportSummary({ summary, markdown }: { summary: string; markdown: boolean }) {
+  return (
+    <p className="mt-2 text-sm text-muted-foreground">
+      {markdown ? (
+        <ReactMarkdown
+          skipHtml
+          allowedElements={INLINE_ELEMENTS}
+          unwrapDisallowed
+          components={summaryComponents}
+        >
+          {summary}
+        </ReactMarkdown>
+      ) : (
+        summary
+      )}
+    </p>
+  )
+}
+
 interface ReportContentProps {
   content: string | null
   contentFormat: ContentFormat
@@ -173,10 +216,23 @@ export function ReportContent({ content, contentFormat, className }: ReportConte
     )
   }
 
+  const [metadata, body] = splitFrontmatter(content)
   return (
     <div className={cn('max-w-none text-sm text-foreground', className)}>
-      <ReactMarkdown skipHtml components={reportMarkdownComponents}>
-        {content}
+      {metadata !== null && (
+        <pre
+          aria-label="Report metadata"
+          className="mb-4 overflow-x-auto rounded-lg border border-border bg-surface2 p-3 font-mono text-xs text-muted-foreground"
+        >
+          {metadata}
+        </pre>
+      )}
+      <ReactMarkdown
+        skipHtml
+        remarkPlugins={REMARK_PLUGINS}
+        components={reportMarkdownComponents}
+      >
+        {body}
       </ReactMarkdown>
     </div>
   )
