@@ -255,6 +255,89 @@ A cancelled request has no `generate_report` event; its `ai.request` still ends.
 A 502 for truncation names `max_output_tokens`. No error saves a Report. A failure
 at the writer stage happens after the research call was sent and accounted.
 
+## Web research (proposed; not implemented until approved)
+
+**Scope.** The research call gets the provider's own web tools; the writer never does. No fetcher of
+ours. Docs read 2026-11-30: [WS] platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool,
+[WF] …/web-fetch-tool, [ST] …/server-tools, [SR] …/build-with-claude/handling-stop-reasons, [EF]
+…/build-with-claude/effort, [OA] developers.openai.com/api/docs/guides/tools-web-search and /pricing,
+[OR] openrouter.ai/docs/guides/features/server-tools/web-search, [X] docs.x.ai/developers/tools/
+(web-search, citations, tool-usage-details) and docs.x.ai/developers/pricing.
+
+| Provider | Endpoint, tool | Search price | This PR |
+|---|---|---|---|
+| Anthropic | `/v1/messages`; `web_search_20250305` (5 uses), `web_fetch_20250910` (3 uses, 8,000 tokens each) | $10/1k, errors free; fetch free; results billed as input [WS][WF] | yes |
+| OpenAI | `/v1/responses`, `web_search`; `web_search_call` items, `url_citation`, `include: web_search_call.action.sources`; stores unless `store:false` | $10/1k + tokens [OA] | refuse |
+| xAI | `/v1/responses`, `web_search`; `max_turns` does not cap calls [X] | $5/1k, failures free | refuse |
+| OpenRouter | `openrouter:web_search` in `tools`; `server_tool_use_details`; default engine `auto` may be a third party (Exa, …) | $0.001–0.015, or passed through [OR] | refuse |
+
+OpenAI and xAI need a second client (request, extractor, stop states, usage) per provider; the model
+list for either is not on the pages read, nor is xAI's response schema. Recommended: Anthropic
+now, the others as follow-ups. A research model outside the exact [WS]/[WF] model list (and any other
+provider) is **409 `web_research_unsupported`** before admission: nothing sent, no offline fallback.
+A 400 saying the organisation disabled the tool maps to it too. The basic versions avoid the code
+execution that dynamic filtering runs [ST], so search and fetch are the only tools. `anthropic-version`
+stays `2023-06-01` (not verified live with these tools).
+
+**Complete only if** `stop_reason` is `end_turn` and at least one search or fetch result block holds a
+result. Otherwise 502, nothing saved, call stays accounted: `max_tokens` → `output_truncated` as now;
+`pause_turn` → `research_incomplete`; `refusal` → `model_refused`; any other → `provider_error`; no
+search, only errors (a 200 whose `content` is an error object), or only empty lists →
+`research_not_performed`. Refusing beats marking: a report that says "researched" is what went wrong.
+Some failed searches are fine if one succeeded. No continuation: one approval is one request, and 8
+tool uses stay under the 10-iteration loop limit [SR] in the usual case. The writer gets the same
+`stop_reason` check on Anthropic. The answer is the text after the last tool block, joined with no
+separator (citations split sentences); narration between searches is dropped.
+
+**Time.** Per call 180 → **300 s** (16,000 tokens at the observed 67/s is 239 s). Dispatch 305 s; stale
+360 s (20 + 300 + 5 + 30 = 355); nginx 540 → **780 s** (two calls, 325 s each, plus overhead); browser
+600 → **840 s**. Order kept: call < dispatch < stale, 2 × dispatch < nginx < browser. No streaming.
+Search time is unmeasured.
+
+**Cost.** The research reservation is prompt + 150,000 input tokens for tool results (each loop rebills
+them) + `max_output_tokens` + 5 × $0.01. This is an **allowance, not a bound**: search result size has no
+documented cap, and PDFs ignore `max_content_tokens` [WF]. Settled cost = reported tokens (cache reads
+and writes counted as input, so possibly a little low) + `usage.server_tool_use.web_search_requests` ×
+$0.01; if that count is missing, cost is unknown and the reservation stands. The fee is a dated constant,
+the one exception to "no built-in prices". Unpriced models: blocked, or permitted with unknown cost, as now.
+
+**Approval.** `ApprovedOutbound` gets `web_tools: bool`, in the digest and the seal, set only by
+`approve_feed_research`. The gateway passes tools only for `threat_research` with a sealed `true`; it
+refuses `threat_research` without it and any other action with it. The outcome and `FeedResearch` seals
+also cover the sources and search count.
+
+**Disclosure.** The item's text goes to Anthropic. Queries the model derives from it go to its search
+backend, and sites it fetches see the request. So web tools need an effective marking of **CLEAR**; GREEN is
+403 `web_research_restricted`. GREEN feeds can then no longer generate reports. The UI sentence says
+all this; the writer stage is unchanged.
+
+**Injection.** Fetched pages are hostile. The model holds one feed item and two web tools: no instance
+data, so nothing here to exfiltrate. Anthropic fetches only URLs already in the conversation [WF]. The item's
+own link is one; a planted URL in its text is another (residual). No domain list: vendor advisories are the
+point, and any list would miss some. Research text stays delimited, redacted and cut as before. CISA pages
+carry TLP banners: the skill says never quote banners, headers or footers, and not to open pages on
+sharing markings. A trip is still `sharing_forbidden`, shown as "The research text mentions a sharing
+marking, so no report was made. Generating again may work."
+
+**Audit.** `ai.request` adds `web_tools: true` (initiated and terminal), `searches` and `fetches` (terminal,
+counted from result blocks). Never queries, URLs or text.
+
+**Sources.** Taken from result blocks (fetched pages, and cited search results), http(s) only, redacted,
+deduplicated, at most 20, part of the TLP scan. They go to the writer as data and, after its answer, the
+server appends `## Sources retrieved during research` with bare URLs (no page titles). URLs in the body remain
+model-written and are not verified.
+
+**Effort.** `output_config.effort: "medium"` for both stages, only for the exact models listed in [EF]
+(Fable, Mythos, Opus 4.5 to 5.5, Sonnet 4.6 to 5.5, Haiku 5.5); anything else, and other providers, get
+nothing. Not `low`: lower effort makes fewer tool calls, and [EF] warns Haiku 5.5 skips searches there.
+
+**Limit.** Default 1,024 → **16,000** (model, gateway and migration 014's server default). Above about
+20,000 the call can time out first; the settings text says so. An inference test sends and reserves
+`min(limit, 1024)`, as today. Existing rows: 014 changes a row only if it still has 1,024, its
+`updated_at` is under 29 days old, and no `ai_usage_policy.update` event exists. Every policy PUT writes
+that event in the same transaction and audit retention is at least 30 days, so such a row was never
+changed. Older rows are left alone. A fresh install qualifies. Downgrade restores the default only.
+
 ## Residual risk
 
 The user does not see either prompt. Feed text written to manipulate a model could
