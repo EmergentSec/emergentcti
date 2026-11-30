@@ -567,6 +567,21 @@ def test_cancelled_run_raises_and_saves_nothing(
     assert len(httpx_mock.get_requests()) == 1  # Neither the next feed nor NVD.
 
 
+def test_cancel_during_the_last_source_saves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed = aggregator(tmp_path)
+
+    def last_source() -> list[dict[str, object]]:
+        feed.cancel()
+        return [{"title": "x"}]
+
+    monkeypatch.setattr(feed, "fetch_vendor_advisories", last_source)
+    with pytest.raises(FeedAggregationCancelledError):
+        feed.aggregate()
+    assert not (tmp_path / "state.json").exists()
+
+
 def test_exception_in_the_waiting_thread_kills_the_child() -> None:
     """Ctrl-C, or a timeout signal, while the main thread waits."""
 
