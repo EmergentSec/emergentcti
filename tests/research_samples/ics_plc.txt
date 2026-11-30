@@ -1,0 +1,21 @@
+Summary:
+  A hard-coded credential in ExamplePLC allows control-logic changes; a traffic light controller integrator is among the users.
+
+Key facts:
+  - CVSS / severity: 9.1 (v3.1, ICS-CERT)
+  - Affected: ExamplePLC firmware < 3.2
+  - Patched in: 3.2 (2026-11-01)
+  - Protocol: proprietary TCP/44818, plus Modbus
+
+MITRE techniques exercised:
+  - T0812: Default Credentials
+  - T0843: Program Download
+
+Sources cited:
+  - https://www.cisa.gov/news-events/ics-advisories/icsa-26-301-01: advisory
+
+Open questions / uncertain items:
+  - Number of exposed devices
+
+Recommended next step:
+  - Segment controllers; block 44818/tcp at the perimeter.

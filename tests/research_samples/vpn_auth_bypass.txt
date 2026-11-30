@@ -1,0 +1,24 @@
+Summary:
+  An authentication bypass in ExampleVPN 9.x lets a remote, unauthenticated attacker read session tokens. Internet-facing gateways are affected; severity is critical.
+
+Key facts:
+  - CVSS / severity: 9.8 (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H, v3.1, NVD); 9.3 (v4.0, vendor)
+  - Affected: ExampleVPN Gateway 9.1 through 9.4.2, and 10.0 or 10.1
+  - Patched in: 9.4.3 / 10.1.1 (2026-11-04)
+  - Public PoC: yes, https://github.com/example/poc
+  - Exploited in the wild: yes, CISA KEV (added 2026-11-06)
+  - Remotely reachable pre-auth: yes, unless the portal is restricted by source IP
+
+MITRE techniques exercised:
+  - T1190: Exploit Public-Facing Application
+  - T1539: Steal Web Session Cookie
+
+Sources cited:
+  - https://vendor.example/advisories/2026-11: affected versions
+  - https://www.cisa.gov/known-exploited-vulnerabilities-catalog: exploitation status
+
+Open questions / uncertain items:
+  - Whether 8.x is affected: unknown, vendor and CSAF disagree
+
+Recommended next step:
+  - Patch, rotate sessions and review gateway logs from 2026-10-20.

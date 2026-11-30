@@ -8,12 +8,14 @@ import asyncio
 import codecs
 import encodings
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import socket
 import time
 import uuid
 from collections.abc import Callable
@@ -24,7 +26,7 @@ from encodings.aliases import aliases as codec_aliases
 from functools import lru_cache
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urljoin
 
 import httpx
@@ -44,6 +46,34 @@ def _finite_number(value: Any) -> int | float | None:
         return value if math.isfinite(value) else None
     except OverflowError:  # An integer too large for a float.
         return None
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_global(address: str) -> bool:
+    """Whether ``address`` is public, judging an embedded IPv4 address too."""
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address | None] = [ip]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            candidates = [ip.ipv4_mapped]
+        candidates.append(ip.sixtofour)
+        candidates.extend(ip.teredo or ())
+        if ip in _NAT64:
+            candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    return all(c is None or (c.is_global and not c.is_multicast) for c in candidates)
+
+
+def _origin(url: httpx.URL) -> str:
+    return f"{url.scheme}://{url.netloc.decode('ascii', 'replace').rpartition('@')[2]}"
+
+
+class _Response(NamedTuple):
+    body: bytes
+    content_type: str | None
+    #: ``scheme://host[:port]`` that served the body, after any redirects.
+    origin: str
 
 
 @lru_cache(maxsize=8)
@@ -317,6 +347,36 @@ class FeedAggregator:
             f" HTTP {status}" if status is not None else "",
         )
 
+    @staticmethod
+    def _resolve(host: str) -> list[str]:
+        """Every address ``host`` resolves to. ``getaddrinfo`` also reads odd IPv4 forms."""
+        found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        return [str(entry[4][0]) for entry in found]
+
+    async def _is_public(self, host: str, response: httpx.Response) -> bool:
+        """Whether the host that sent ``response`` is public, or may be."""
+        stream = response.extensions.get("network_stream")
+        try:
+            peer = stream.get_extra_info("server_addr") if stream is not None else None
+            if peer and _is_global(str(peer[0])):
+                return True  # Whatever its name resolves to now.
+            addresses = await asyncio.to_thread(self._resolve, host)
+            return not addresses or any(_is_global(address) for address in addresses)
+        except (OSError, UnicodeError, ValueError):
+            return True
+
+    async def _is_only_public(self, host: str) -> bool:
+        """Whether every address of ``host`` is public.
+
+        The connection resolves the name again, so a name whose answer changes
+        in between (DNS rebinding) is not caught.
+        """
+        try:
+            addresses = await asyncio.to_thread(self._resolve, host)
+            return bool(addresses) and all(_is_global(address) for address in addresses)
+        except (OSError, UnicodeError, ValueError):
+            return False
+
     async def _fetch_response_async(
         self,
         url: str,
@@ -324,7 +384,7 @@ class FeedAggregator:
         params: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
         timeout: float,
-    ) -> tuple[bytes, str | None]:
+    ) -> _Response:
         """Bound the entire redirect chain and raw transfer by one deadline."""
         current = url
         request_headers = {**(headers or {}), "Accept-Encoding": "identity"}
@@ -349,6 +409,12 @@ class FeedAggregator:
                                 target.port,
                             ):
                                 request_headers = {"Accept-Encoding": "identity"}
+                            if (
+                                next_target.host != target.host
+                                and await self._is_public(target.host, response)
+                                and not await self._is_only_public(next_target.host)
+                            ):
+                                raise ValueError("Feed redirect to a non-public address")
                             current = next_url
                             params = None
                             continue
@@ -369,7 +435,9 @@ class FeedAggregator:
                             content.extend(chunk)
                             if len(content) > self.MAX_RESPONSE_BYTES:
                                 raise ValueError("Feed response exceeds size limit")
-                        return bytes(content), response.headers.get("content-type")
+                        return _Response(
+                            bytes(content), response.headers.get("content-type"), _origin(target)
+                        )
         raise ValueError("Feed redirect limit reached")
 
     def _fetch_response(
@@ -379,7 +447,7 @@ class FeedAggregator:
         params: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
-    ) -> tuple[bytes, str | None]:
+    ) -> _Response:
         """Fetch from a synchronous caller, returning or raising within a bound.
 
         ``asyncio.timeout`` interrupts every network wait, but not a DNS lookup:
@@ -388,7 +456,7 @@ class FeedAggregator:
         also works when the calling thread already runs an event loop.
         """
         limit = self.FETCH_TIMEOUT_SECONDS if timeout is None else timeout
-        result: Future[tuple[bytes, str | None]] = Future()
+        result: Future[_Response] = Future()
 
         def fetch() -> None:
             try:
@@ -411,14 +479,17 @@ class FeedAggregator:
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> bytes:
-        return self._fetch_response(url, params=params, headers=headers, timeout=timeout)[0]
+        return self._fetch_response(url, params=params, headers=headers, timeout=timeout).body
 
     def _parse_feed(self, url: str) -> Any:
         """Fetch a feed and parse it, as UTF-8, in a child process with a time limit."""
         if self._cancelled.is_set():
             raise feed_sandbox.FeedParseCancelledError
-        body, content_type = self._fetch_response(url)
-        return feed_sandbox.parse(_decode_feed(body, content_type), self._cancelled)
+        response = self._fetch_response(url)
+        document = _decode_feed(response.body, response.content_type)
+        feed = feed_sandbox.parse(document, self._cancelled)
+        feed["fetched_from"] = response.origin
+        return feed
 
     def _generate_item_id(self, item: dict[str, Any]) -> str:
         """Generate unique ID for an item"""
@@ -518,6 +589,8 @@ class FeedAggregator:
                     "description": entry.get("summary", ""),
                     "published": entry.get("published", fallback),
                     "raw": entry,
+                    # Callers decide what an item from another host is worth.
+                    "fetched_from": feed.get("fetched_from"),
                 }
                 item_id = self._generate_item_id(item)
                 if not self._is_new_item(item_id):
@@ -568,12 +641,13 @@ class FeedAggregator:
 
         try:
             self.logger.info("Fetching CVEs from NVD")
-            data = json.loads(self._fetch_bytes(url, params=params, headers=headers))
+            response = self._fetch_response(url, params=params, headers=headers)
+            data = json.loads(response.body)
             vulnerabilities = data.get("vulnerabilities", [])
 
             for vuln in vulnerabilities:
                 try:
-                    item = self._nvd_item(vuln)
+                    item = {**self._nvd_item(vuln), "fetched_from": response.origin}
                     item_id = self._generate_item_id(item)
                     if self._is_new_item(item_id) and self._matches_filters(item):
                         items.append(item)
@@ -755,7 +829,10 @@ class FeedAggregator:
         """
         try:
             url = f"https://api.msrc.microsoft.com/sug/v2.0/en-US/vulnerability/{cve_number}"
-            data = json.loads(self._fetch_bytes(url, timeout=timeout))
+            response = self._fetch_response(url, timeout=timeout)
+            if response.origin != _origin(httpx.URL(url)):
+                raise ValueError("MSRC lookup was redirected to another host")
+            data = json.loads(response.body)
             if isinstance(data, dict):
                 severity = data.get("severity", "UNKNOWN")
                 impact = data.get("impact", "")

@@ -1,0 +1,20 @@
+Summary:
+  Exposed Redis and etcd services are used to deploy a miner; not a vulnerability, a misconfiguration.
+
+Key facts:
+  - Affected: internet-facing Redis without auth
+  - Exploited in the wild: yes, internal honeypots and one public report
+  - Remotely reachable pre-auth: yes
+
+MITRE techniques exercised:
+  - T1133: External Remote Services
+  - T1496: Resource Hijacking
+
+Sources cited:
+  - https://blog.example/redis-miner: campaign
+
+Open questions / uncertain items:
+  - Private mining pool ownership
+
+Recommended next step:
+  - Bind to localhost or require TLS and authentication.

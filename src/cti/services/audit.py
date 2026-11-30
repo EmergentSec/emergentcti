@@ -91,8 +91,8 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
@@ -114,11 +114,14 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from starlette.types import Message, Receive, Scope, Send
 
+    from cti.models.ai import AiProvider
+
 __all__ = [
     "ACTION_CATALOG",
     "AUDIT_RETENTION_BATCH_SIZE",
     "Actor",
     "ActorType",
+    "AiRequestAudit",
     "AuditOutcome",
     "AuditRetentionError",
     "AuditWriteError",
@@ -628,6 +631,105 @@ async def begin_disclosure(
 
 # Strong references for outcome writes that outlive a cancelled request.
 _pending_writes: set[asyncio.Task[Any]] = set()
+
+
+def _keep[T](coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """Start a write that no cancellation of the caller can stop."""
+    task = asyncio.ensure_future(coro)
+    _pending_writes.add(task)
+    task.add_done_callback(_pending_writes.discard)
+    return task
+
+
+class AiRequestAudit:
+    """``ai.request`` events for one outbound provider call.
+
+    ``begin`` is handed to the service or gateway as ``before_provider_call`` /
+    ``before_dispatch``: it writes ``initiated`` (strict) just before the
+    provider is contacted, so a failed write means a 503 and no provider call.
+    A cached model listing never calls it, so serving the cache records no
+    ``ai.request``. Summaries carry only ``{operation, provider, model,
+    error_code}`` plus identifiers passed as ``extra``: never the prompt, the
+    response text or a provider error message.
+    """
+
+    def __init__(
+        self,
+        actor: Actor,
+        operation: str,
+        provider: AiProvider,
+        model: str | None,
+        *,
+        extra: Mapping[str, object] | None = None,
+    ) -> None:
+        self.actor = actor
+        self.provider = provider.value
+        self.meta: dict[str, object] = {
+            "operation": operation,
+            "provider": provider.value,
+            "model": model,
+            **(extra or {}),
+        }
+        self._initiated: asyncio.Task[Disclosure] | None = None
+
+    async def begin(self) -> None:
+        """Write ``initiated``. A cancelled caller does not stop the write, so
+        ``finish`` can still learn whether there is an event to terminate."""
+        self._initiated = _keep(
+            begin_disclosure(
+                actor=self.actor,
+                action="ai.request",
+                resource_type="ai_provider",
+                resource_id=self.provider,
+                summary=self.meta,
+            )
+        )
+        await asyncio.shield(self._initiated)
+
+    async def finish(self, error_code: str | None) -> None:
+        """Write the terminal event, even if the caller is cancelled meanwhile.
+
+        A task, as in the gateway: an anyio shield stops neither a native
+        ``task.cancel()`` nor a second one.
+        """
+        if self._initiated is None:  # The provider was not contacted.
+            return
+        await asyncio.shield(_keep(self._finish(self._initiated, error_code)))
+
+    async def _finish(self, initiated: asyncio.Task[Disclosure], error_code: str | None) -> None:
+        try:
+            disclosure = await initiated
+        except Exception:  # Not written (logged there), so nothing to terminate.
+            return
+        await disclosure.record_outcome(
+            AuditOutcome.SUCCEEDED if error_code is None else AuditOutcome.FAILED,
+            {**self.meta, "error_code": error_code},
+        )
+
+    async def finish_unexpected(self) -> None:
+        """For a path that is already raising: never masks that exception.
+
+        If ``initiated`` is still being written, it is not waited for (the write
+        may be stuck): the terminal event follows on its own once it commits.
+        """
+        if self._initiated is not None and not self._initiated.done():
+            _keep(self._finish(self._initiated, "internal_error"))
+            return
+        with suppress(asyncio.CancelledError):
+            await self.finish("internal_error")
+
+    async def not_attempted(self, db: AsyncSession, status_code: int, error_code: str) -> None:
+        """Refused before contacting the provider (e.g. not configured)."""
+        await db.rollback()
+        await record_independent(
+            actor=self.actor,
+            action="ai.request",
+            resource_type="ai_provider",
+            resource_id=self.provider,
+            outcome=AuditOutcome.FAILED,
+            summary={**self.meta, "error_code": error_code, "status": status_code},
+            strict=False,
+        )
 
 
 async def _reap(task: asyncio.Future[Any]) -> None:

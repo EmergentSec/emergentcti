@@ -3,8 +3,9 @@
 from cti.services.threat_intel.pipeline import (
     FeedFetchResult,
     GenerateReportResult,
+    collect_feeds,
     fetch_feeds,
-    generate_report_from_item,
+    generate_report,
     list_skills,
     load_skill,
 )
@@ -12,8 +13,9 @@ from cti.services.threat_intel.pipeline import (
 __all__ = [
     "FeedFetchResult",
     "GenerateReportResult",
+    "collect_feeds",
     "fetch_feeds",
-    "generate_report_from_item",
+    "generate_report",
     "list_skills",
     "load_skill",
 ]

@@ -7,8 +7,8 @@ adapter; nothing leaves the process.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import perf_counter
@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 
 from cti.core.security import encrypt_config
 from cti.models.ai import AiProvider, AiProviderConfig
@@ -32,12 +32,14 @@ from cti.services.ai.base import (
     AiAdapterError,
     make_ai_error,
 )
-from cti.services.ai.outbound_types import ApprovedOutbound, OutboundRef
 from cti.services.audit import Actor
+from tests.approval_helpers import mint_test_approval
 
 if TYPE_CHECKING:
     from pytest_httpx import HTTPXMock
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from cti.services.ai.outbound_types import ApprovedOutbound
 
 FAKE_KEY = "sk-test-gateway-not-a-real-key-7777"
 SENTINEL = "RESPONSE-SENTINEL-feedface"
@@ -659,10 +661,15 @@ async def test_truncated_completion_is_succeeded_and_billable(
 def test_stale_bound_exceeds_the_longest_dispatch() -> None:
     longest = max(gateway._dispatch_timeout(action) for action in AiAction)
     assert longest == COMPLETION_TIMEOUT_SECONDS
-    # Leave room for settling the record after the dispatch was interrupted.
-    assert longest + gateway.DISPATCH_GRACE_SECONDS + 30 < (
-        gateway.STALE_RESERVATION_AFTER.total_seconds()
+    # The clock starts at admission, and the interrupted dispatch must still settle.
+    assert (
+        gateway.PRE_DISPATCH_SECONDS
+        + longest
+        + gateway.DISPATCH_GRACE_SECONDS
+        + gateway.SETTLEMENT_MARGIN_SECONDS
+        < gateway.STALE_RESERVATION_AFTER.total_seconds()
     )
+    assert gateway.SETTLEMENT_MARGIN_SECONDS >= 30
 
 
 @pytest.mark.parametrize("action", list(AiAction))
@@ -694,13 +701,7 @@ async def test_dispatch_is_bounded_by_wall_clock(
     approved = (
         None
         if action is AiAction.INFERENCE_TEST
-        else ApprovedOutbound(
-            AiProvider.OPENAI,
-            "gpt-test",
-            hashlib.sha256(INFERENCE_PROMPT.encode()).hexdigest(),
-            INFERENCE_PROMPT,
-            (),
-        )
+        else mint_test_approval(content=INFERENCE_PROMPT, item_refs=())
     )
     started = perf_counter()
     outcome = await run(action=action, approved=approved)
@@ -769,6 +770,234 @@ async def test_before_dispatch_failure_releases_reservation_and_sends_nothing(
     assert await records(db_session) == []
 
 
+class Hook:
+    """A ``before_dispatch`` that waits until released."""
+
+    def __init__(self) -> None:
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+
+
+async def test_stuck_hook_cannot_outlive_its_reservation(
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reviewer's case: a hook held past the stale window, then let go."""
+    await set_price(db_session)
+    await set_policy(db_session, max_concurrent_requests=1)
+    hook, first, second = Hook(), BlockingAdapter(), BlockingAdapter()
+    stuck = asyncio.create_task(run(adapter=cast("Any", first), before_dispatch=hook))
+    await hook.entered.wait()
+    clock[0] += gateway.STALE_RESERVATION_AFTER + timedelta(seconds=1)
+    other = asyncio.create_task(run(adapter=cast("Any", second)))
+    await second.entered.wait()  # admitted: the first no longer counts
+
+    hook.release.set()
+    with pytest.raises(gateway.PreDispatchTimeoutError) as excinfo:
+        await stuck
+    assert excinfo.value.status_code == 503
+    assert first.calls == 0
+    second.release.set()
+    assert (await other).ok
+    assert [row.status for row in await records(db_session)] == ["succeeded"]
+
+
+async def test_pre_dispatch_phase_is_bounded(
+    db_session: AsyncSession, configured: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await set_price(db_session)
+    await set_policy(db_session, max_concurrent_requests=1)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.1)
+    hook, adapter = Hook(), BlockingAdapter()
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await asyncio.wait_for(run(adapter=cast("Any", adapter), before_dispatch=hook), 5)
+    assert adapter.calls == 0
+    assert await records(db_session) == []  # released: the slot is free again
+    adapter.release.set()
+    monkeypatch.undo()
+    assert (await run(adapter=cast("Any", adapter))).ok
+
+
+async def test_the_phase_is_timed_from_admission(
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],  # Still: the event-loop clock alone must refuse.
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Time spent inside admission, after the reservation's timestamp, counts."""
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.2)
+    original = gateway._admit
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        admitted = await original(*args, **kwargs)
+        await asyncio.sleep(0.3)
+        return admitted
+
+    monkeypatch.setattr(gateway, "_admit", slow)
+    adapter = BlockingAdapter()
+    adapter.release.set()
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await run(adapter=cast("Any", adapter))
+    assert adapter.calls == 0
+    assert await records(db_session) == []
+
+
+async def test_a_hook_that_swallows_the_timeout_still_sends_nothing(
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],  # Still: the event-loop clock alone must refuse.
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.1)
+
+    async def stubborn() -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+
+    adapter = BlockingAdapter()
+    adapter.release.set()
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await run(adapter=cast("Any", adapter), before_dispatch=stubborn)
+    assert adapter.calls == 0
+    assert await records(db_session) == []
+
+
+async def test_a_hooks_own_timeout_error_is_not_relabelled(
+    db_session: AsyncSession, configured: None
+) -> None:
+    await set_price(db_session)
+
+    async def failing() -> None:
+        raise TimeoutError("the hook's own")
+
+    with pytest.raises(TimeoutError, match="the hook's own"):
+        await run(before_dispatch=failing)
+    assert await records(db_session) == []
+
+
+@pytest.mark.parametrize("change", ["deleted", "settled"])
+async def test_a_reservation_lost_before_dispatch_sends_nothing(
+    db_session: AsyncSession, configured: None, change: str
+) -> None:
+    await set_price(db_session)
+
+    async def lose() -> None:
+        if change == "deleted":
+            await db_session.execute(delete(AiUsageRecord))
+        else:
+            await db_session.execute(update(AiUsageRecord).values(status="failed"))
+        await db_session.commit()
+
+    adapter = BlockingAdapter()
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await run(adapter=cast("Any", adapter), before_dispatch=lose)
+    assert adapter.calls == 0
+    expected = [] if change == "deleted" else ["failed"]
+    assert [row.status for row in await records(db_session)] == expected
+
+
+async def test_a_slow_recheck_is_bounded_too(
+    db_session: AsyncSession, configured: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.1)
+
+    async def stuck(*_args: Any) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(gateway, "_still_reserved", stuck)
+    adapter = BlockingAdapter()
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await asyncio.wait_for(run(adapter=cast("Any", adapter)), 5)
+    assert adapter.calls == 0
+
+
+async def test_a_stuck_release_does_not_hold_the_caller(
+    db_session: AsyncSession, configured: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.1)
+    monkeypatch.setattr(gateway, "RELEASE_WAIT_SECONDS", 0.1)
+    go, original = asyncio.Event(), gateway._release
+
+    async def stuck(*args: Any) -> None:
+        await go.wait()
+        await original(*args)
+
+    monkeypatch.setattr(gateway, "_release", stuck)
+    started = perf_counter()
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await asyncio.wait_for(run(before_dispatch=Hook()), 10)
+    assert perf_counter() - started < 8
+    go.set()
+    await asyncio.gather(*gateway._pending)
+    assert await records(db_session) == []
+
+
+@pytest.mark.parametrize("times", [1, 3])
+async def test_cancellation_before_dispatch_releases_and_sends_nothing(
+    db_session: AsyncSession, configured: None, times: int
+) -> None:
+    await set_price(db_session)
+    hook, adapter = Hook(), BlockingAdapter()
+    task = asyncio.create_task(run(adapter=cast("Any", adapter), before_dispatch=hook))
+    await hook.entered.wait()
+    for _ in range(times):
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.gather(*gateway._pending)
+    assert adapter.calls == 0
+    assert await records(db_session) == []
+
+
+@pytest.mark.parametrize("times", [1, 3])
+async def test_cancellation_during_reconciliation_keeps_the_known_outcome(
+    db_session: AsyncSession,
+    configured: None,
+    monkeypatch: pytest.MonkeyPatch,
+    times: int,
+) -> None:
+    """The answer arrived, so it was billed: recording less would understate spend."""
+    await set_price(db_session)
+    entered, go, original = asyncio.Event(), asyncio.Event(), gateway.reconcile
+    settled: list[bool] = []
+
+    async def paused(*args: Any, **kwargs: Any) -> bool:
+        entered.set()
+        await go.wait()
+        settled.append(await original(*args, **kwargs))
+        return settled[-1]
+
+    monkeypatch.setattr(gateway, "reconcile", paused)
+    adapter = BlockingAdapter()
+    adapter.release.set()
+    task = asyncio.create_task(run(adapter=cast("Any", adapter)))
+    await entered.wait()
+    for _ in range(times):
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    go.set()
+    await asyncio.gather(*gateway._pending)
+    assert settled == [True]
+    [row] = await records(db_session)
+    assert (row.status, row.billable, row.input_tokens, row.output_tokens) == (
+        "succeeded", "yes", 3, 1,
+    )  # fmt: skip
+    assert row.cost_usd is not None
+
+
 async def test_undecryptable_key_releases_reservation(
     db_session: AsyncSession, clock: list[datetime], httpx_mock: HTTPXMock
 ) -> None:
@@ -802,25 +1031,13 @@ async def test_not_configured_is_rejected_without_record(
 REPORT_GENERATION = cast("AiAction", "report_generation")  # stand-in: not exposed yet
 
 
-def approval(**overrides: Any) -> ApprovedOutbound:
-    values: dict[str, Any] = {
-        "provider": AiProvider.OPENAI,
-        "model": "gpt-test",
-        "digest": "d" * 64,
-        "content": "approved content",
-        "item_refs": (OutboundRef(type="report", id="r1"),),
-    }
-    values.update(overrides)
-    return ApprovedOutbound(**values)
-
-
 @pytest.mark.parametrize(
     "approved",
     [
         None,
-        approval(provider=AiProvider.ANTHROPIC),
-        approval(model="gpt-other"),
-        approval(content="something else"),
+        mint_test_approval(provider=AiProvider.ANTHROPIC),
+        mint_test_approval(model="gpt-other"),
+        mint_test_approval(content="something else"),
     ],
     ids=["missing", "other-provider", "other-model", "other-content"],
 )
@@ -842,7 +1059,7 @@ async def test_content_bearing_action_requires_matching_approval(
 
 def test_matching_approval_passes_the_check() -> None:
     gateway.require_approval(
-        REPORT_GENERATION, AiProvider.OPENAI, "gpt-test", "approved content", approval()
+        REPORT_GENERATION, AiProvider.OPENAI, "gpt-test", "approved content", mint_test_approval()
     )
 
 
@@ -851,7 +1068,10 @@ async def test_inference_test_refuses_any_prompt_but_the_fixed_one(
 ) -> None:
     await set_price(db_session)
     with pytest.raises(gateway.GatewayRejectionError) as caught:
-        await run(prompt="Summarise report 42", approved=approval(content="Summarise report 42"))
+        await run(
+            prompt="Summarise report 42",
+            approved=mint_test_approval(content="Summarise report 42"),
+        )
     assert caught.value.error.category == AiErrorCategory.SHARING_NOT_APPROVED
     assert httpx_mock.get_requests() == []
 
