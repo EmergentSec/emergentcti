@@ -97,7 +97,11 @@ export function AiGuardrailsForm() {
           <h3 id="ai-guardrails-title" className="text-base font-semibold text-foreground">
             Spending guardrails
           </h3>
-          <p className="mt-1 text-sm text-muted-foreground">Local operational limits for billable inference tests.</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Local operational limits for every billable request: connection tests, threat research and report
+            writing. A connection test never asks for more than 1,024 output tokens. What research reserves for web
+            searches is an allowance, not a limit.
+          </p>
         </div>
 
         <p className="flex items-start gap-2 rounded-lg border border-warning bg-warning-soft px-3 py-2 text-sm text-warning-ink">
@@ -151,6 +155,11 @@ export function AiGuardrailsForm() {
                 onChange={(e) => setDraft({ ...draft, max_requests_per_minute: e.target.value })}
               />
             </div>
+
+            <p className="text-xs text-muted-foreground">
+              Thinking counts toward max output tokens. The default is 16,000; above about 20,000, a report can time
+              out first (300 seconds per request).
+            </p>
 
             <fieldset className="space-y-2">
               <legend className="text-sm font-medium text-foreground">Unpriced models</legend>

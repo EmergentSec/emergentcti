@@ -27,6 +27,11 @@ export type AiErrorCategory =
   | 'model_blocked_unpriced'
   | 'sharing_forbidden'
   | 'sharing_not_approved'
+  | 'web_research_unsupported'
+  | 'web_research_restricted'
+  | 'research_not_performed'
+  | 'research_incomplete'
+  | 'model_refused'
 
 export type AiUsageSource = 'provider_reported' | 'unknown'
 export type AiCostSource = 'estimated' | 'unknown'
@@ -49,6 +54,8 @@ export interface AiModel {
 export interface AiError {
   category: AiErrorCategory
   message: string
+  /** Set when the research text, not the item, mentions a sharing marking. */
+  reason?: 'research_marking'
 }
 
 export interface AiProviderStatus {
@@ -82,6 +89,8 @@ export interface AiSettings {
   default: AiDefault | null
   /** Research (gather) and writer (report) model slots for the threat-intel pipeline. */
   roles: AiModelRoles
+  /** Whether the research model can search the web; null when none is chosen. */
+  research_web_search: boolean | null
 }
 
 export interface AiModelList {

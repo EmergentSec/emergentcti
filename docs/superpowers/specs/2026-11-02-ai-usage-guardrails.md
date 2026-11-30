@@ -40,7 +40,7 @@ must deviate, ask the coordinator first.
 | column | type | default |
 |---|---|---|
 | monthly_budget_usd | Numeric(12,4) nullable | NULL = no budget |
-| max_output_tokens | int not null, 1..32000 | 1024 |
+| max_output_tokens | int not null, 1..32000 | 1024; 16000 from migration 014 |
 | max_concurrent_requests | int not null, 1..50 | 2 |
 | max_requests_per_minute | int not null, 1..600 | 10 |
 | unpriced_model_policy | 'block' \| 'permit' | 'block' |
@@ -48,6 +48,7 @@ must deviate, ask the coordinator first.
 
 `ai_model_pricing`: PK (provider, model); input_usd_per_mtok and output_usd_per_mtok are
 Numeric(12,6), >= 0; updated_at. Pricing is admin-entered only. No built-in price table ships.
+One exception (#44): the price of one Anthropic web search, a dated constant in the gateway.
 
 `ai_usage_records`:
 - id uuid PK; actor_user_id nullable FK users (SET NULL); actor_label String (copied, as audit does)
@@ -73,8 +74,8 @@ That is conservative and never double counts: each record contributes exactly on
 plus 60 seconds (`max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60`; process crash)
 stops counting toward concurrency but still counts its `reserved_usd` toward spend.
 The usage API shows it as status `reserved` with `stale: true`. The age counts from admission,
-so a live request must be done within it: 20 s before dispatch + the longest dispatch (180 s) +
-5 s grace + 30 s to settle is 235 s, below 240 s (a test pins the sum).
+so a live request must be done within it: 20 s before dispatch + the longest dispatch (300 s) +
+5 s grace + 30 s to settle is 355 s, below 360 s (a test pins the sum).
 
 ## T1: the gateway (`cti/services/ai/gateway.py`)
 
@@ -90,7 +91,11 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
 2. **Reservation upper bound**: `input_upper = len(prompt.encode("utf-8")) + 64` tokens (each BPE
    token is at least one byte) and `output_upper = max_output_tokens`. reserved_usd =
    input_upper·in_price + output_upper·out_price per million. The adapter **must** send
-   `max_output_tokens` as the provider's max-tokens parameter so the bound holds.
+   `max_output_tokens` as the provider's max-tokens parameter so the bound holds. An inference
+   test uses `min(max_output_tokens, 1024)`. **Web research is not bounded** (#44): its reservation is
+   an allowance that adds 150,000 tool input tokens and 5 search fees, because no provider documents
+   a limit on the size of search results. Its cost adds the reported searches and is unknown when
+   that count is missing.
    **Before dispatch**: the `before_dispatch` audit hook, decrypting the key and a last check that
    the reservation is still `reserved` must finish within 20 seconds of the reservation's timestamp
    (`PRE_DISPATCH_SECONDS`; the event-loop clock interrupts, and the wall clock, which staleness
@@ -109,7 +114,10 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    `prompt_tokens`/`completion_tokens`). Invalid or missing values give None. The adapter sets
    `truncated` from the provider's stop signal. A truncated completion remains succeeded and
    billable; the caller decides whether to use its text. `truncated = False` does not mean
-   complete: content filters, refusals and unknown stop signals are not reported by it.
+   complete: content filters, refusals and unknown stop signals are not reported by it. `incomplete`
+   reports them for Anthropic's content-bearing calls (#44); such a call is also succeeded and billable.
+   Content-bearing calls pass `CompletionOptions`: medium effort, sent only to models documented for
+   it, and web tools, only for `threat_research` with an approval sealed for them.
    The gateway bounds each dispatch by wall clock at the action's timeout plus a 5 second grace
    (so the adapter's own timeout, which knows whether anything was sent, fires first). Exceeding
    it settles as failed / `timeout` / billable unknown; caller cancellation stays `cancelled`.
@@ -128,7 +136,9 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    `INFERENCE_PROMPT`.
 
 New `AiErrorCategory` values: `budget_exceeded`, `concurrency_limit`, `local_rate_limited`,
-`model_blocked_unpriced`, `sharing_forbidden`, `sharing_not_approved`. Do **not** add them to
+`model_blocked_unpriced`, `sharing_forbidden`, `sharing_not_approved`, and (#44)
+`web_research_unsupported`, `web_research_restricted`, `research_not_performed`,
+`research_incomplete`, `model_refused`. Do **not** add them to
 `ck_ai_providers_last_check_category`: they never occur on `check`.
 
 ## T1: API (all admin-only, mounted under `/api/v1/settings/ai`)

@@ -96,6 +96,14 @@ describe('ReportContent tables', () => {
     expect(container.querySelector('a')).toBeNull()
   })
 
+  it('links the autolinks of the server-written source list, and only them', () => {
+    const container = renderMarkdown(
+      'See http://evil.example\n\n## Sources retrieved during research\n\n- <https://vendor.example/a?b=c>\n',
+    )
+    const links = [...container.querySelectorAll('a')].map((a) => a.getAttribute('href'))
+    expect(links).toEqual(['https://vendor.example/a?b=c'])
+  })
+
   it('leaves pipes in prose and code alone', () => {
     const container = renderMarkdown('cat a | grep b\n\n```\n| a |\n|---|\n```')
     expect(container.querySelector('table')).toBeNull()

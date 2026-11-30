@@ -143,7 +143,9 @@ These are the rules that satisfy "never falsely report an event was recorded".
 5. **AI requests** (provider check, model listing, inference test): `initiated`
    (strict) before calling the provider, then `succeeded` or `failed`
    (`strict=False`) with `{"operation", "provider", "model", "error_code"}`.
-   Never store the prompt, response text, or provider error body.
+   Never store the prompt, response text, or provider error body. Threat research adds
+   `web_tools: true`, and its terminal event how many `searches` and `fetches` returned a result:
+   never queries, URLs or page text.
    A request refused before `initiated` was attempted (policy, approval, or a
    pre-dispatch timeout whose hook never ran) is a failed attempt under rule 2:
    one `failed` event with the code and status, and no `initiated` is invented.

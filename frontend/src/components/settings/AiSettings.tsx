@@ -22,6 +22,7 @@ import {
   useSetAiDefault,
   useSetAiRole,
 } from '@/hooks/useAiSettings'
+import { RESEARCH_MODEL_UNSUPPORTED } from '@/lib/aiCopy'
 import { aiRequestErrorMessage, describeAiCategory } from '@/lib/aiErrors'
 import { displayTokenCount, displayUsdEstimate, inferenceTestBlockReason } from '@/lib/aiDisplay'
 import { formatRelativeTime } from '@/lib/utils'
@@ -75,7 +76,7 @@ export function AiSettings() {
             settings={data}
             role="research"
             title="Research model"
-            description="Faster / cheaper model that gathers sources and facts for threat intel deep-dives."
+            description="Faster / cheaper model that searches the web for threat intel deep-dives. Needs a model with web search."
           />
           <RoleModelSection
             settings={data}
@@ -84,7 +85,7 @@ export function AiSettings() {
             description="Stronger model that turns research into house-format threat reports."
           />
           <DefaultModelSection settings={data} />
-          <ThreatIntelPanel />
+          <ThreatIntelPanel researchWebSearch={data.research_web_search} />
         </>
       )}
     </div>
@@ -101,7 +102,7 @@ function Disclosure() {
           Each provider bills your account for usage and handles data under its own policies. Saving a key,
           checking a connection, or listing models never sends indicators, reports, or other data from this
           instance. Fetching threat feeds stays local; research and report writing send only the prompts you
-          explicitly start to the configured providers.
+          explicitly start to the configured providers. Research also searches the web through its provider.
         </p>
       </div>
     </div>
@@ -456,6 +457,9 @@ function RoleModelSection({
             </p>
           )}
         </div>
+        {role === 'research' && settings.research_web_search === false && (
+          <p className="text-sm text-destructive">{RESEARCH_MODEL_UNSUPPORTED}</p>
+        )}
 
         {configured.length === 0 ? (
           <p className="text-sm text-muted-foreground">Save a provider key above to choose a model.</p>

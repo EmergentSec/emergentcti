@@ -13,6 +13,7 @@ import type {
   ThreatIntelItemPage,
 } from '@/api/threatIntel'
 import { AI_ERROR_MESSAGES } from '@/lib/aiErrors'
+import { RESEARCH_MODEL_UNSUPPORTED } from '@/lib/aiCopy'
 
 vi.mock('@/api/threatIntel', () => ({
   fetchThreatIntelFeeds: vi.fn(),
@@ -75,11 +76,11 @@ function newClient() {
   return new QueryClient({ defaultOptions: { queries: { retry: false } } })
 }
 
-function renderPanel(client = newClient()) {
+function renderPanel(client = newClient(), researchWebSearch: boolean | null = true) {
   const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <ThreatIntelPanel />
+        <ThreatIntelPanel researchWebSearch={researchWebSearch} />
       </MemoryRouter>
     </QueryClientProvider>,
   )
@@ -456,7 +457,7 @@ describe('sharing', () => {
       renderPanel()
       await select()
       expect(generateButton().disabled).toBe(true)
-      expect(screen.getByText(/Only TLP:CLEAR and TLP:GREEN items can be sent/)).toBeTruthy()
+      expect(screen.getByText(/Only TLP:CLEAR items can be researched/)).toBeTruthy()
       fireEvent.click(generateButton())
       expect(api.generateThreatIntelReport).not.toHaveBeenCalled()
     },
@@ -481,23 +482,53 @@ describe('sharing', () => {
     expect(region.textContent).toBe('')
     await select('red')
     expect(document.getElementById(id)).toBe(region)
-    expect(region.textContent).toMatch(/Only TLP:CLEAR and TLP:GREEN items can be sent/)
+    expect(region.textContent).toMatch(/Only TLP:CLEAR items can be researched/)
   })
 
-  it.each(['clear', 'green'] as const)('enables Generate for tlp %s', async (tlp) => {
-    stored(item({ tlp }))
+  it('enables Generate for tlp clear', async () => {
+    stored(item({ tlp: 'clear' }))
     renderPanel()
     await select()
     expect(generateButton().disabled).toBe(false)
     expect(screen.queryByText(/Only TLP:CLEAR/)).toBeNull()
   })
 
+  it('disables Generate for tlp green and says that searching would leave the community', async () => {
+    stored(item({ tlp: 'green' }))
+    renderPanel()
+    await select()
+    expect(generateButton().disabled).toBe(true)
+    const region = document.getElementById('threat-intel-blocked')!
+    expect(region.textContent).toMatch(/TLP:GREEN/)
+    expect(region.textContent).toMatch(/search service and to websites outside its community/)
+  })
+
+  it('says before Generate that the research model cannot search, and what to choose', async () => {
+    renderPanel(newClient(), false)
+    await select()
+    expect(generateButton().disabled).toBe(true)
+    expect(screen.getByText(RESEARCH_MODEL_UNSUPPORTED)).toBeTruthy()
+    fireEvent.click(generateButton())
+    expect(api.generateThreatIntelReport).not.toHaveBeenCalled()
+  })
+
+  it.each([true, null])('says nothing about the research model when it is %s', async (supported) => {
+    renderPanel(newClient(), supported)
+    await select()
+    expect(screen.queryByText(RESEARCH_MODEL_UNSUPPORTED)).toBeNull()
+    expect(generateButton().disabled).toBe(false)
+  })
+
   it('says before Generate where the item and the result go', async () => {
     renderPanel()
     await select()
     const note = screen.getByText(
-      'Clicking Generate sends this feed item to the configured research model, and the result to the writer model.',
+      /^Clicking Generate sends this feed item to the configured research model, which searches the web/,
     )
+    expect(note.textContent).toMatch(/queries it derives from the item reach the provider's search service/)
+    expect(note.textContent).toMatch(/websites it opens see the request/)
+    expect(note.textContent).toMatch(/writer model, which has no web access/)
+    expect(note.textContent).toMatch(/allowance, not a limit/)
     expect(note.compareDocumentPosition(generateButton())).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
     expect(generateButton().getAttribute('aria-describedby')).toBe(note.id)
   })
@@ -675,6 +706,11 @@ describe('generate errors', () => {
 
   it.each([
     ['sharing_forbidden', 403],
+    ['web_research_unsupported', 409],
+    ['web_research_restricted', 403],
+    ['research_not_performed', 502],
+    ['research_incomplete', 502],
+    ['model_refused', 502],
     ['budget_exceeded', 402],
     ['concurrency_limit', 429],
     ['timeout', 502],
@@ -682,6 +718,15 @@ describe('generate errors', () => {
     const failure = await generateFailure(httpError(status, { category, message: 'raw' }))
     expect(failure.textContent).toContain(AI_ERROR_MESSAGES[category])
     expect(failure.textContent).not.toMatch(/may still be being saved/)
+  })
+
+  it('explains a marking in the research text, not in the item', async () => {
+    const failure = await generateFailure(
+      httpError(403, { category: 'sharing_forbidden', message: 'raw', reason: 'research_marking' }),
+    )
+    expect(failure.textContent).toContain(
+      'The research text mentions a sharing marking, so no report was made. Generating again may work.',
+    )
   })
 
   it('explains a changed item without mentioning a preview', async () => {

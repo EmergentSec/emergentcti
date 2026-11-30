@@ -27,7 +27,8 @@ import {
   type ThreatIntelItem,
   type ThreatIntelItemPage,
 } from '@/api/threatIntel'
-import { aiErrorFromResponse, aiRequestErrorMessage } from '@/lib/aiErrors'
+import { RESEARCH_MODEL_UNSUPPORTED } from '@/lib/aiCopy'
+import { AI_ERROR_MESSAGES, aiErrorFromResponse, aiRequestErrorMessage } from '@/lib/aiErrors'
 import { entityDetailPath } from '@/lib/safeAppPath'
 
 const PAGE_SIZE = 50
@@ -39,8 +40,11 @@ const GENERATE_KEY = ['threat-intel-generate'] as const
 type GenerateRun = Pick<ThreatIntelItem, 'id' | 'title'>
 type RunState = MutationState<GenerateReportResponse, Error, GenerateRun>
 
-function isShareable(item: ThreatIntelItem): boolean {
-  return item.tlp === 'clear' || item.tlp === 'green'
+/** Why the item can't be researched on the web, or null. */
+function blockedReason(item: ThreatIntelItem): string | null {
+  if (item.tlp === 'clear') return null
+  if (item.tlp === 'green') return AI_ERROR_MESSAGES.web_research_restricted
+  return "This item can't be sent to an AI provider. Only TLP:CLEAR items can be researched."
 }
 
 /** The parsed link when it is an absolute http(s) URL. */
@@ -94,7 +98,11 @@ function generateErrorMessage(err: unknown, title: string): string {
 function generateFailureReason(err: unknown): string {
   if (isSessionFailure(err)) return SESSION_MESSAGE
   // The shared copy for these two describes the preview flow and a missing key.
-  switch (aiErrorFromResponse(err)?.category) {
+  const error = aiErrorFromResponse(err)
+  if (error?.reason === 'research_marking') {
+    return 'The research text mentions a sharing marking, so no report was made. Generating again may work.'
+  }
+  switch (error?.category) {
     case 'sharing_not_approved':
       return 'The feed item changed while the report was being generated. Review the item and try again.'
     case 'not_configured':
@@ -104,7 +112,7 @@ function generateFailureReason(err: unknown): string {
   }
 }
 
-export function ThreatIntelPanel() {
+export function ThreatIntelPanel({ researchWebSearch }: { researchWebSearch: boolean | null }) {
   const { toast } = useToast()
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
@@ -169,10 +177,11 @@ export function ThreatIntelPanel() {
       .reduce((max, [, data]) => Math.max(max, data?.total ?? 0), 0)
   const pages = Math.max(page, Math.ceil(total / PAGE_SIZE))
   const selected = items.find((item) => item.id === selectedId)
-  const blocked = selected !== undefined && !isShareable(selected)
+  const blocked = selected ? blockedReason(selected) : null
+  const unsupported = researchWebSearch === false
 
   const handleGenerate = () => {
-    if (!selected || blocked) return
+    if (!selected || blocked || unsupported) return
     // The disabled state renders too late to stop a second click in the same tick.
     if (queryClient.isMutating({ mutationKey: GENERATE_KEY }) > 0) return
     generate.mutate({ id: selected.id, title: selected.title })
@@ -247,19 +256,21 @@ export function ThreatIntelPanel() {
         {selected && <ItemDetails item={selected} />}
         {/* Always mounted: a live region must exist before its text changes. */}
         <p id="threat-intel-blocked" role="status" className="text-sm text-destructive">
-          {blocked &&
-            "This item can't be sent to an AI provider. Only TLP:CLEAR and TLP:GREEN items can be sent."}
+          {blocked}
         </p>
 
         <div className="space-y-2">
           <p id="threat-intel-destination" className="text-sm text-muted-foreground">
-            Clicking Generate sends this feed item to the configured research model, and the result to the
-            writer model.
+            Clicking Generate sends this feed item to the configured research model, which searches the web:
+            queries it derives from the item reach the provider's search service, and websites it opens see the
+            request. The result and its sources go to the writer model, which has no web access. Research costs
+            are reserved as an allowance, not a limit: the size of search results is not known in advance.
           </p>
+          {unsupported && <p className="text-sm text-destructive">{RESEARCH_MODEL_UNSUPPORTED}</p>}
           <Button
             variant="outline"
             aria-describedby="threat-intel-destination"
-            disabled={!selected || blocked || isGenerating}
+            disabled={!selected || blocked !== null || unsupported || isGenerating}
             onClick={handleGenerate}
           >
             {isGenerating ? 'Generating…' : 'Generate report'}

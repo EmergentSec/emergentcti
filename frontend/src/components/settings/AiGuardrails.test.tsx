@@ -66,6 +66,16 @@ describe('AiGuardrailsForm', () => {
     )
   })
 
+  it('says what it covers: tests, research and report writing', async () => {
+    api.getAiUsagePolicy.mockResolvedValue(usagePolicy())
+    renderForm()
+    const section = await screen.findByRole('region', { name: 'Spending guardrails' })
+    expect(within(section).getByText(/connection tests, threat research and report writing/)).toBeTruthy()
+    expect(within(section).queryByText(/billable inference tests/)).toBeNull()
+    expect(within(section).getByText(/allowance, not a limit/)).toBeTruthy()
+    expect(await within(section).findByText(/above about 20,000, a report can time out first/)).toBeTruthy()
+  })
+
   it('shows validation error for out-of-range tokens', async () => {
     api.getAiUsagePolicy.mockResolvedValue(usagePolicy({ monthly_budget_usd: null }))
     renderForm()

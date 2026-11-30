@@ -140,11 +140,12 @@ the one the configuration gives the source now, so tightening a feed's `"tlp"`
 covers items already stored. An item whose feed is no longer configured, or an
 unreadable configuration, is Unspecified. A refetch may tighten a stored marking,
 never loosen it, so loosening a feed's configuration affects new items only.
-`is_shareable(..., EXTERNAL_AI)` then allows only CLEAR and GREEN. API keys never
+`is_shareable(..., EXTERNAL_AI)` then allows only CLEAR and GREEN, and web research (below) only
+CLEAR, so in practice only CLEAR items become reports. API keys never
 see RED items. The saved Report's TLP is left Unspecified.
 
-To use a private or custom feed, an administrator adds for example
-`"tlp": "green"` to its `rss_feeds` entry.
+To use a private or custom feed, an administrator adds `"tlp": "clear"` to its `rss_feeds` entry,
+which states that its items may be searched for on the web.
 
 ## Approvals
 
@@ -164,7 +165,7 @@ deleted or demoted admin is `sharing_not_approved`.
 
 `ApprovedOutbound`, `FeedResearch` and the gateway's `InferenceOutcome` carry an
 HMAC over their fields (an outcome's covers the approval's seal, the usage record
-id, the text and `truncated`). The key is random per process and never stored.
+id, the text, `truncated`, `incomplete` and the web tools' counts and sources). The key is random per process and never stored.
 `require_approval` verifies the seal in constant time before admission, in addition
 to comparing provider, model and content; `feed_research` and
 `approve_feed_writer` verify theirs. A value built, copied with changes or altered
@@ -190,7 +191,7 @@ credentials redacted, and is then truncated (title 1,000 characters, description
 Both calls pass `before_dispatch`, which writes `ai.request` `initiated` in an
 independent transaction. If that write fails, nothing is sent, the reservation is
 released and the response is 503. Operations are `threat_research` and
-`report_write`; summaries add `item_id`. A truncated or empty answer is recorded
+`report_write`; summaries add `item_id`, and for research `web_tools`, `searches` and `fetches`. A truncated or empty answer is recorded
 as `failed` with `output_truncated` or `empty_output`. An answer is empty if no
 letter or digit is left outside HTML tags and comments once the telemetry footer
 and invisible characters are gone. Only a real footer is removed: the last three
@@ -223,16 +224,16 @@ Each failed attempt also records exactly one `threat_intel.generate_report`
 
 | Refusal | Status | `generate_report` reason | `ai.request` of that stage |
 |---|---|---|---|
-| TLP, approval | 403 | category | one `failed` |
+| TLP, approval, GREEN for web research | 403 | category | one `failed` |
 | unknown item | 404 | `not_found` | one `failed` |
 | role not configured | 409 | `not_configured` | none (no provider chosen) |
-| provider not configured, unpriced | 409 | category | one `failed` |
+| provider not configured, unpriced, no web search | 409 | category | one `failed` |
 | budget | 402 | `budget_exceeded` | one `failed` |
 | concurrency, rate | 429 | category | one `failed` |
 | pre-dispatch timeout, audit hook never ran | 503 | `pre_dispatch_timeout` | one `failed` |
 | pre-dispatch timeout, hook ran (or still runs) | 503 | `pre_dispatch_timeout` | `initiated`, then `failed` |
 | `initiated` could not be written | 503 | `audit_unavailable` (tried once; logged if that fails too) | none |
-| provider error, empty, truncated | 502 | code | `initiated`, then `failed` |
+| provider error, empty, truncated, not researched, paused, refused | 502 | code | `initiated`, then `failed` |
 | anything unforeseen before or during a provider call | 500 | `internal_error` | `initiated` (if written), then `failed` |
 | anything unforeseen after the writer answered (its Report cannot be saved or returned) | 500, or 502 `invalid_report` | `internal_error` or `invalid_report` | `initiated`, then `succeeded`: the call did succeed and was billed |
 
@@ -243,19 +244,19 @@ A cancelled request has no `generate_report` event; its `ai.request` still ends.
 | 401 | `{detail}`: not signed in |
 | 402 | `budget_exceeded` |
 | 403 | `{detail}`: not an admin, or an API key |
-| 403 | `sharing_forbidden` (TLP of the item or of the research) or `sharing_not_approved` (item changed, or no longer an active admin) |
+| 403 | `sharing_forbidden` (TLP of the item or of the research) or `sharing_not_approved` (item changed, or no longer an active admin) or `web_research_restricted` (GREEN) |
 | 404 | `{detail: "Feed item not found"}` |
-| 409 | `not_configured` or `model_blocked_unpriced` |
+| 409 | `not_configured`, `model_blocked_unpriced` or `web_research_unsupported` |
 | 422 | validation |
 | 429 | `concurrency_limit` or `local_rate_limited` |
 | 500 | `{detail}`: unforeseen failure |
-| 502 | provider category, or `{detail}` for truncated, empty or unusable output |
+| 502 | provider category, `research_not_performed`, `research_incomplete`, `model_refused`, or `{detail}` for truncated, empty or unusable output |
 | 503 | `{detail: "Audit log unavailable"}`, or another `{detail}` when the request could not be started in time (nothing was sent) |
 
 A 502 for truncation names `max_output_tokens`. No error saves a Report. A failure
 at the writer stage happens after the research call was sent and accounted.
 
-## Web research (proposed; not implemented until approved)
+## Web research
 
 **Scope.** The research call gets the provider's own web tools; the writer never does. No fetcher of
 ours. Docs read 2026-11-30: [WS] platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool,
@@ -272,10 +273,13 @@ ours. Docs read 2026-11-30: [WS] platform.claude.com/docs/en/agents-and-tools/to
 | OpenRouter | `openrouter:web_search` in `tools`; `server_tool_use_details`; default engine `auto` may be a third party (Exa, …) | $0.001–0.015, or passed through [OR] | refuse |
 
 OpenAI and xAI need a second client (request, extractor, stop states, usage) per provider; the model
-list for either is not on the pages read, nor is xAI's response schema. Recommended: Anthropic
-now, the others as follow-ups. A research model outside the exact [WS]/[WF] model list (and any other
+list for either is not on the pages read, nor is xAI's response schema. They, and OpenRouter, are
+follow-ups. A research model outside the exact [WS]/[WF] model list (and any other
 provider) is **409 `web_research_unsupported`** before admission: nothing sent, no offline fallback.
-A 400 saying the organisation disabled the tool maps to it too. The basic versions avoid the code
+The message names a model to choose. `GET /settings/ai` returns `research_web_search` (null when no
+research model is set), and the UI says so beside the model and disables Generate before any click.
+A 400 saying the organisation disabled the tool maps to it too (502, after the call; its exact text
+is not documented, so the match is by phrase and unverified). The basic versions avoid the code
 execution that dynamic filtering runs [ST], so search and fetch are the only tools. `anthropic-version`
 stays `2023-06-01` (not verified live with these tools).
 
@@ -286,20 +290,22 @@ search, only errors (a 200 whose `content` is an error object), or only empty li
 `research_not_performed`. Refusing beats marking: a report that says "researched" is what went wrong.
 Some failed searches are fine if one succeeded. No continuation: one approval is one request, and 8
 tool uses stay under the 10-iteration loop limit [SR] in the usual case. The writer gets the same
-`stop_reason` check on Anthropic. The answer is the text after the last tool block, joined with no
+`stop_reason` check on Anthropic. A failed or refused call is logged with its category, HTTP status,
+`stop_reason`, tool error codes (documented ones; anything else is "other") and counts: never queries,
+URLs or text. The answer is the text after the last tool block, joined with no
 separator (citations split sentences); narration between searches is dropped.
 
 **Time.** Per call 180 → **300 s** (16,000 tokens at the observed 67/s is 239 s). Dispatch 305 s; stale
 360 s (20 + 300 + 5 + 30 = 355); nginx 540 → **780 s** (two calls, 325 s each, plus overhead); browser
 600 → **840 s**. Order kept: call < dispatch < stale, 2 × dispatch < nginx < browser. No streaming.
-Search time is unmeasured.
+Search time is unmeasured until a live check.
 
 **Cost.** The research reservation is prompt + 150,000 input tokens for tool results (each loop rebills
 them) + `max_output_tokens` + 5 × $0.01. This is an **allowance, not a bound**: search result size has no
 documented cap, and PDFs ignore `max_content_tokens` [WF]. Settled cost = reported tokens (cache reads
 and writes counted as input, so possibly a little low) + `usage.server_tool_use.web_search_requests` ×
 $0.01; if that count is missing, cost is unknown and the reservation stands. The fee is a dated constant,
-the one exception to "no built-in prices". Unpriced models: blocked, or permitted with unknown cost, as now.
+the one exception to "no built-in prices". The UI says it is an allowance. Unpriced models: blocked, or permitted with unknown cost, as now.
 
 **Approval.** `ApprovedOutbound` gets `web_tools: bool`, in the digest and the seal, set only by
 `approve_feed_research`. The gateway passes tools only for `threat_research` with a sealed `true`; it
@@ -316,7 +322,7 @@ data, so nothing here to exfiltrate. Anthropic fetches only URLs already in the 
 own link is one; a planted URL in its text is another (residual). No domain list: vendor advisories are the
 point, and any list would miss some. Research text stays delimited, redacted and cut as before. CISA pages
 carry TLP banners: the skill says never quote banners, headers or footers, and not to open pages on
-sharing markings. A trip is still `sharing_forbidden`, shown as "The research text mentions a sharing
+sharing markings. A trip is still `sharing_forbidden`, with `reason: "research_marking"` in the body, shown as "The research text mentions a sharing
 marking, so no report was made. Generating again may work."
 
 **Audit.** `ai.request` adds `web_tools: true` (initiated and terminal), `searches` and `fetches` (terminal,
@@ -324,8 +330,15 @@ counted from result blocks). Never queries, URLs or text.
 
 **Sources.** Taken from result blocks (fetched pages, and cited search results), http(s) only, redacted,
 deduplicated, at most 20, part of the TLP scan. They go to the writer as data and, after its answer, the
-server appends `## Sources retrieved during research` with bare URLs (no page titles). URLs in the body remain
-model-written and are not verified.
+server appends `## Sources retrieved during research` with CommonMark autolinks (no page titles). A URL
+with white space, `<`, `>`, or a control or hidden character is dropped. With none to list, the section
+says no page was opened or cited. A heading in the answer that copies the section's name is renamed. If
+the answer may leave a fence or raw HTML block open, which would hide what follows, the list comes first
+(after the frontmatter); that reading is a scanner, not a Markdown parser, so a disguise it misreads is a
+residual risk. URLs in the body remain model-written and are not verified.
+
+**Summary.** The first paragraph of the Executive Summary on one line, Markdown kept, at most 2,000
+characters, cut at a word with an ellipsis and never inside an unclosed `**` or backtick.
 
 **Effort.** `output_config.effort: "medium"` for both stages, only for the exact models listed in [EF]
 (Fable, Mythos, Opus 4.5 to 5.5, Sonnet 4.6 to 5.5, Haiku 5.5); anything else, and other providers, get
@@ -333,7 +346,7 @@ nothing. Not `low`: lower effort makes fewer tool calls, and [EF] warns Haiku 5.
 
 **Limit.** Default 1,024 → **16,000** (model, gateway and migration 014's server default). Above about
 20,000 the call can time out first; the settings text says so. An inference test sends and reserves
-`min(limit, 1024)`, as today. Existing rows: 014 changes a row only if it still has 1,024, its
+`min(limit, 1024)`. Existing rows: 014 changes a row only if it still has 1,024, its
 `updated_at` is under 29 days old, and no `ai_usage_policy.update` event exists. Every policy PUT writes
 that event in the same transaction and audit retention is at least 30 days, so such a row was never
 changed. Older rows are left alone. A fresh install qualifies. Downgrade restores the default only.
@@ -344,6 +357,7 @@ The user does not see either prompt. Feed text written to manipulate a model cou
 influence the research output, which reaches the writer unreviewed, and so the
 text of the saved Report. Delimiting lowers this risk; it does not remove it.
 Mitigations: input is bounded and limited to configured feeds; both prompts
-delimit, neutralize and redact; no instance data is present to exfiltrate, and
-the pipeline gives the models no tools; output is saved only as an AI-generated,
+delimit, neutralize and redact; no instance data is present to exfiltrate; the
+research model has only the provider's web search and fetch, and the writer no
+tools; output is saved only as an AI-generated,
 Unspecified-TLP Report for human review.
