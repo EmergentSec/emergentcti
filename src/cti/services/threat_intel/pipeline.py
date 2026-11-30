@@ -33,6 +33,7 @@ from cti.schemas.ai import AiModelRole
 from cti.schemas.report import ReportCreate
 from cti.services import ai_settings_service, audit, report_service
 from cti.services.ai import feed_text, gateway, outbound
+from cti.services.ai.base import make_ai_error
 from cti.services.threat_intel.feed_aggregator import (
     FeedAggregationCancelledError,
     FeedAggregator,
@@ -45,6 +46,7 @@ from cti.services.threat_intel.feed_config import (
     source_label,
     storable,
 )
+from cti.services.threat_intel.report_text import summary_from_markdown, with_sources
 from cti.services.tlp import hide_red_for, not_red_clause
 
 if TYPE_CHECKING:
@@ -419,15 +421,21 @@ def _title_from_markdown(content: str, fallback: str) -> str:
     raise AssertionError("unreachable: the last candidate is readable")
 
 
-def _summary_from_markdown(content: str) -> str | None:
-    marker = "## Executive Summary"
-    if marker not in content:
-        return None
-    body = content.split(marker, 1)[1]
-    next_heading = re.search(r"\n##\s+", body)
-    section = body[: next_heading.start()] if next_heading else body
-    text = re.sub(r"\s+", " ", section).strip()
-    return text[:2000] if text else None
+def _log_failure(
+    action: AiAction, category: str, outcome: gateway.InferenceOutcome, detail: str = ""
+) -> None:
+    """Enough to diagnose a failed call: codes and counts, never content or URLs."""
+    web = outcome.web
+    logger.warning(
+        "AI %s failed: category=%s stop_reason=%s tool_errors=%s searches=%s fetches=%s %s",
+        action.value,
+        category,
+        outcome.stop_reason,
+        ",".join(web.tool_errors) or "none" if web else None,
+        web.searches if web else None,
+        web.fetches if web else None,
+        detail,
+    )
 
 
 async def _dispatch(
@@ -461,23 +469,35 @@ async def _dispatch(
     except BaseException:
         await request.finish_unexpected()
         raise
+    counts: dict[str, object] = {}
+    if outcome.web is not None:
+        counts = {"searches": outcome.web.searches, "fetches": outcome.web.fetches}
+
+    async def failed(code: str, detail: str = "") -> None:
+        _log_failure(action, code, outcome, detail)
+        await request.finish(code, counts)
+
     if outcome.error is not None:
-        await request.finish(outcome.error.category.value)
+        # The message is one of our own fixed texts, with the HTTP status.
+        await failed(outcome.error.category.value, outcome.error.message)
         raise ProviderFailureError(outcome.error)
     if outcome.truncated:
-        await request.finish("output_truncated")
+        await failed("output_truncated")
         raise ThreatIntelError(
             502,
             "The model's answer was cut off at the max_output_tokens limit, so no report was "
             "saved. Raise max_output_tokens in the AI usage policy and try again.",
             "output_truncated",
         )
+    if outcome.incomplete is not None:
+        await failed(outcome.incomplete.value)
+        raise ProviderFailureError(make_ai_error(outcome.incomplete))
     if not outcome.ok or not feed_text.answer_text(outcome.text):
-        await request.finish("empty_output")
+        await failed("empty_output")
         raise ThreatIntelError(
             502, "The model returned no text, so no report was saved.", "empty_output"
         )
-    await request.finish(None)
+    await request.finish(None, counts)
     return outcome
 
 
@@ -523,7 +543,10 @@ async def generate_report(
             action.value,
             selection.provider,
             selection.model,
-            extra={"item_id": str(item_id)},
+            extra={
+                "item_id": str(item_id),
+                **({"web_tools": True} if action is AiAction.THREAT_RESEARCH else {}),
+            },
         )
 
     request = request_audit(AiAction.THREAT_RESEARCH, research_sel)
@@ -568,9 +591,9 @@ async def generate_report(
             origin=ReportOrigin.INTERNAL,
             source_name="Threat Intel Pipeline",
             published_at=now,
-            summary=_summary_from_markdown(body),
+            summary=summary_from_markdown(body),
             source_url=safe_source_url(item.link) if item else None,
-            content=body,
+            content=with_sources(body, research.sources),
             content_format=ContentFormat.MARKDOWN,
             is_ai_generated=True,
             ai_provider=writer_sel.provider.value,

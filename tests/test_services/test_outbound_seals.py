@@ -14,9 +14,10 @@ from cti.models.ai import AiProvider
 from cti.models.ai_usage import AiAction
 from cti.models.threat_intel import ThreatIntelItem
 from cti.models.user import User, UserRole
+from cti.schemas.ai import AiErrorCategory
 from cti.services.ai import gateway, outbound, outbound_types
 from cti.services.ai.outbound_types import ApprovedOutbound, FeedResearch, OutboundRef
-from tests.approval_helpers import mint_test_approval, mint_test_outcome
+from tests.approval_helpers import TEST_WEB, mint_test_approval, mint_test_outcome
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -116,6 +117,9 @@ def test_forged_approval_is_refused(forge: Callable[[ApprovedOutbound], Any]) ->
         ("content", Agreeable("approved content")),
         ("content", b"approved content"),
         ("seal", "0" * 64),
+        ("web_tools", True),
+        ("web_tools", 0),
+        ("web_tools", None),
     ],
 )
 def test_the_seal_covers_every_field(field: str, value: Any) -> None:
@@ -138,6 +142,38 @@ def test_a_genuine_approval_is_accepted_and_copies_stay_genuine() -> None:
         gateway.require_approval(
             AiAction.REPORT_WRITE, PROVIDER, "gpt-test", "approved content", same
         )
+
+
+@pytest.mark.parametrize("action", list(AiAction))
+@pytest.mark.parametrize("web_tools", [False, True])
+def test_web_tools_belong_to_research_and_nothing_else(action: AiAction, web_tools: bool) -> None:
+    approved = mint_test_approval(web_tools=web_tools)
+
+    def check() -> None:
+        gateway.require_approval(action, PROVIDER, "gpt-test", "approved content", approved)
+
+    if action is AiAction.INFERENCE_TEST or web_tools != (action is AiAction.THREAT_RESEARCH):
+        with pytest.raises(gateway.GatewayRejectionError) as caught:
+            check()
+        assert caught.value.error.category.value == "sharing_not_approved"
+    else:
+        check()
+
+
+def test_an_approval_cannot_be_given_web_tools() -> None:
+    for forged in (
+        dataclasses.replace(mint_test_approval(), web_tools=True),
+        with_web(mint_test_approval()),
+    ):
+        with pytest.raises(gateway.GatewayRejectionError):
+            gateway.require_approval(
+                AiAction.THREAT_RESEARCH, PROVIDER, "gpt-test", "approved content", forged
+            )
+
+
+def with_web(approved: ApprovedOutbound) -> ApprovedOutbound:
+    object.__setattr__(approved, "web_tools", True)
+    return approved
 
 
 def test_existing_checks_still_apply_to_sealed_approvals() -> None:
@@ -209,6 +245,10 @@ async def approved(db_session: AsyncSession, admin: User) -> ApprovedOutbound:
         lambda o: dataclasses.replace(o, text=FORGED),
         lambda o: dataclasses.replace(o, record_id=uuid.uuid4()),
         lambda o: dataclasses.replace(o, record_id=None),
+        lambda o: dataclasses.replace(o, web=None),
+        lambda o: dataclasses.replace(o, web=dataclasses.replace(o.web, sources=("https://x/",))),
+        lambda o: dataclasses.replace(o, web=dataclasses.replace(o.web, searches=9)),
+        lambda o: dataclasses.replace(o, web=dataclasses.replace(o.web, fetches=9)),
         lambda o: dataclasses.replace(o, seal=None),
         lambda o: dataclasses.replace(o, seal=""),
         lambda o: gateway.InferenceOutcome(
@@ -232,6 +272,40 @@ def test_truncation_cannot_be_hidden(admin: User, approved: ApprovedOutbound) ->
             outbound.feed_research(admin, approved, outcome)
 
 
+def test_an_incomplete_answer_is_not_research(admin: User, approved: ApprovedOutbound) -> None:
+    category = AiErrorCategory.RESEARCH_NOT_PERFORMED
+    incomplete = mint_test_outcome(approved, "Summary", incomplete=category)
+    unresearched = mint_test_outcome(approved, "Summary", web=None)
+    empty = mint_test_outcome(
+        approved, "Summary", web=dataclasses.replace(TEST_WEB, retrieved=False)
+    )
+    for outcome in (
+        incomplete,
+        dataclasses.replace(incomplete, incomplete=None),
+        unresearched,
+        empty,
+    ):
+        with pytest.raises(outbound.SharingNotApprovedError):
+            outbound.feed_research(admin, approved, outcome)
+
+
+def test_research_carries_what_the_tools_returned(admin: User, approved: ApprovedOutbound) -> None:
+    research = outbound.feed_research(admin, approved, mint_test_outcome(approved, "Summary"))
+    assert research.sources == TEST_WEB.sources
+    assert approved.web_tools is True
+
+
+async def test_the_writer_approval_never_has_web_tools(
+    db_session: AsyncSession, admin: User, approved: ApprovedOutbound
+) -> None:
+    research = outbound.feed_research(admin, approved, mint_test_outcome(approved, "Summary"))
+    writer = await outbound.approve_feed_writer(
+        db_session, admin, PROVIDER, "gpt-w", research, environment="homelab"
+    )
+    assert writer.web_tools is False
+    assert "https://vendor.example/advisory" in writer.content
+
+
 def test_an_answer_to_another_approval_is_not_research(
     admin: User, approved: ApprovedOutbound
 ) -> None:
@@ -253,6 +327,8 @@ def test_an_altered_approval_holds_no_research(admin: User, approved: ApprovedOu
         {"actor_id": "user:x"},
         {"item_id": uuid.uuid4()},
         {"item_fingerprint": "0" * 64},
+        {"sources": ("https://invented.example/",)},
+        {"sources": ()},
         {"seal": ""},
         {"seal": None},
     ],

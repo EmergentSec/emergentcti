@@ -107,3 +107,27 @@ async def test_set_research_and_writer_roles(client: AsyncClient) -> None:
 async def test_skills_do_not_expose_paths(client: AsyncClient) -> None:
     for row in (await client.get(f"{TI_BASE}/skills")).json():
         assert set(row) == {"id", "title"}
+
+
+async def test_skills_state_what_each_stage_can_look_up(client: AsyncClient) -> None:
+    async def skill(name: str) -> str:
+        content = (await client.get(f"{TI_BASE}/skills/{name}")).json()["content"]
+        return " ".join(content.split())
+
+    researcher, writer = await skill("threat_researcher"), await skill("threat_report_writer")
+    for part in (
+        "web_search",
+        "web_fetch",
+        "Cite only pages the tools returned",
+        "not verified",
+        "banners",
+        "sharing markings",
+    ):
+        assert part in researcher, part
+    for part in (
+        "You have no web access",
+        "Never turn missing evidence into a negative finding",
+        "not verified",
+        "retrieved_sources",
+    ):
+        assert part in writer, part

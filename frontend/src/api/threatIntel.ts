@@ -49,10 +49,10 @@ export interface GenerateReportResponse {
 }
 
 /**
- * The backend makes two provider calls in sequence with 180 s timeouts each.
+ * The backend makes two provider calls in sequence with 300 s timeouts each.
  * This leaves headroom while still letting a stalled request end.
  */
-export const GENERATE_REPORT_TIMEOUT_MS = 600_000
+export const GENERATE_REPORT_TIMEOUT_MS = 840_000
 
 const BASE = '/threat-intel'
 

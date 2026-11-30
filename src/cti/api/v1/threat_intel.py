@@ -200,7 +200,13 @@ async def generate_report(
         return _ai_error(exc.status_code, exc.error)
     except outbound.OutboundApprovalError as exc:
         await failed(403, exc.category)
-        return _ai_error(403, make_ai_error(AiErrorCategory(exc.category)))
+        error = make_ai_error(AiErrorCategory(exc.category))
+        if isinstance(exc, outbound.ResearchMarkedError):
+            return JSONResponse(
+                status_code=403,
+                content={**error.model_dump(mode="json"), "reason": "research_marking"},
+            )
+        return _ai_error(403, error)
     except pipeline.ProviderFailureError as exc:
         await failed(502, exc.error.category.value)
         return _ai_error(502, exc.error)

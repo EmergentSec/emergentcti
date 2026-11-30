@@ -244,7 +244,7 @@ def _migration_011() -> Any:
     return module
 
 
-def _assert_011_schema(connection: Any) -> None:
+def _assert_011_schema(connection: Any, max_output_tokens: int) -> None:
     from sqlalchemy import inspect
 
     inspector = inspect(connection)
@@ -266,7 +266,7 @@ def _assert_011_schema(connection: Any) -> None:
         {
             "id": 1,
             "monthly_budget_usd": None,
-            "max_output_tokens": 1024,
+            "max_output_tokens": max_output_tokens,
             "max_concurrent_requests": 2,
             "max_requests_per_minute": 10,
             "unpriced_model_policy": "block",
@@ -287,7 +287,7 @@ def _down_and_up(connection: Any) -> None:
     from sqlalchemy import inspect
 
     migration = _migration_011()
-    _assert_011_schema(connection)
+    _assert_011_schema(connection, 16000)  # As migration 014 left it.
     with Operations.context(MigrationContext.configure(connection)):
         migration.downgrade()
     tables = set(inspect(connection).get_table_names())
@@ -295,7 +295,7 @@ def _down_and_up(connection: Any) -> None:
     assert "users" in tables
     with Operations.context(MigrationContext.configure(connection)):
         migration.upgrade()
-    _assert_011_schema(connection)
+    _assert_011_schema(connection, 1024)
 
     # ON DELETE SET NULL survives the round trip.
     user_id = uuid.uuid4()

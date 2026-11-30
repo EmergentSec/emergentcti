@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
 
@@ -32,6 +34,7 @@ from cti.services.ai.base import (
     AiAdapterError,
     make_ai_error,
 )
+from cti.services.ai.openai import OpenAiAdapter
 from cti.services.audit import Actor
 from tests.approval_helpers import mint_test_approval
 
@@ -670,6 +673,25 @@ def test_stale_bound_exceeds_the_longest_dispatch() -> None:
         < gateway.STALE_RESERVATION_AFTER.total_seconds()
     )
     assert gateway.SETTLEMENT_MARGIN_SECONDS >= 30
+    assert longest == 300
+
+
+def test_the_proxy_and_the_browser_outlast_both_calls() -> None:
+    """call < dispatch < stale, and two whole calls < nginx < browser."""
+    root = Path(__file__).resolve().parents[2]
+    config = (root / "frontend/nginx/default.conf").read_text()
+    block = config.split("location = /api/v1/threat-intel/generate-report", 1)[1].split("}", 1)[0]
+    proxy = re.search(r"proxy_read_timeout (\d+)s;", block)
+    client = (root / "frontend/src/api/threatIntel.ts").read_text()
+    browser = re.search(r"GENERATE_REPORT_TIMEOUT_MS = ([\d_]+)", client)
+    assert proxy is not None and browser is not None
+    dispatch = COMPLETION_TIMEOUT_SECONDS + gateway.DISPATCH_GRACE_SECONDS
+    assert dispatch > COMPLETION_TIMEOUT_SECONDS
+    assert dispatch < gateway.STALE_RESERVATION_AFTER.total_seconds()
+    both = 2 * (
+        gateway.PRE_DISPATCH_SECONDS + dispatch + gateway.SETTLEMENT_MARGIN_SECONDS
+    )
+    assert both < int(proxy[1]) < int(browser[1]) / 1000
 
 
 @pytest.mark.parametrize("action", list(AiAction))
@@ -697,12 +719,18 @@ async def test_dispatch_is_bounded_by_wall_clock(
                 await asyncio.sleep(0.02)
                 yield b" "
 
-    httpx_mock.add_response(url=CHAT_URL, stream=Drip())
+    httpx_mock.add_response(stream=Drip())
     approved = (
         None
         if action is AiAction.INFERENCE_TEST
-        else mint_test_approval(content=INFERENCE_PROMPT, item_refs=())
+        else mint_test_approval(
+            content=INFERENCE_PROMPT,
+            item_refs=(),
+            web_tools=action is AiAction.THREAT_RESEARCH,
+        )
     )
+    if action is AiAction.THREAT_RESEARCH:
+        monkeypatch.setattr(OpenAiAdapter, "supports_web_research", lambda *_: True)
     started = perf_counter()
     outcome = await run(action=action, approved=approved)
     assert perf_counter() - started < 4
@@ -1115,3 +1143,180 @@ def test_reservation_bound_is_bytes_plus_overhead_and_rounds_up() -> None:
         "x", 1, gateway.Pricing(Decimal("0.0001"), 0)
     ) == Decimal("0.000001")
     assert gateway.reservation_upper_bound(prompt, 100, None) is None
+
+
+# ── Web research (#44) ─────────────────────────────────────────────────────
+
+MESSAGES_URL = "https://api.anthropic.com/v1/messages"
+WEB_MODEL = "claude-sonnet-5"
+
+
+@pytest.fixture
+async def anthropic(db_session: AsyncSession) -> None:
+    db_session.add(
+        AiProviderConfig(
+            provider=AiProvider.ANTHROPIC,
+            credentials_encrypted=encrypt_config({"api_key": FAKE_KEY}),
+        )
+    )
+    db_session.add(
+        AiModelPricing(
+            provider="anthropic",
+            model=WEB_MODEL,
+            input_usd_per_mtok=Decimal("2"),
+            output_usd_per_mtok=Decimal("10"),
+        )
+    )
+    await db_session.commit()
+
+
+def web_message(**usage: Any) -> dict[str, Any]:
+    return {
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "url": "https://a.example/"}],
+            },
+            {"type": "text", "text": SENTINEL},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "server_tool_use": {"web_search_requests": 3},
+            **usage,
+        },
+    }
+
+
+async def run_research(model: str = WEB_MODEL, **overrides: Any) -> gateway.InferenceOutcome:
+    provider = overrides.pop("provider", AiProvider.ANTHROPIC)
+    return await run(
+        action=AiAction.THREAT_RESEARCH,
+        provider=provider,
+        model=model,
+        prompt="prompt",
+        approved=mint_test_approval(
+            provider=provider, model=model, content="prompt", web_tools=True
+        ),
+        **overrides,
+    )
+
+
+async def test_research_reserves_and_costs_the_searches_too(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=MESSAGES_URL, json=web_message())
+    outcome = await run_research()
+    (row,) = await records(db_session)
+    # (6 + 64 prompt + 150,000 tool) x $2 + 16,000 x $10, per million, + 5 x $0.01
+    assert row.reserved_usd == Decimal("0.510140")
+    # 1,000 x $2 + 100 x $10, per million, + 3 x $0.01
+    assert outcome.cost_usd == row.cost_usd == Decimal("0.033000")
+    assert outcome.web is not None and outcome.web.searches == 1
+    sent = httpx_mock.get_request()
+    assert sent is not None
+    body = json.loads(sent.content)
+    assert [tool["name"] for tool in body["tools"]] == ["web_search", "web_fetch"]
+    assert body["max_tokens"] == 16000
+    assert body["output_config"] == {"effort": "medium"}
+
+
+async def test_an_unreported_search_count_keeps_the_reservation(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=MESSAGES_URL, json=web_message(server_tool_use=None))
+    outcome = await run_research()
+    (row,) = await records(db_session)
+    assert outcome.cost_usd is None and row.cost_usd is None
+    assert await committed(db_session) == row.reserved_usd == Decimal("0.510140")
+
+
+async def test_permitted_unpriced_research_has_an_unknown_cost(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await db_session.execute(delete(AiModelPricing))
+    await set_policy(db_session, unpriced_model_policy="permit")
+    httpx_mock.add_response(url=MESSAGES_URL, json=web_message())
+    await run_research()
+    (row,) = await records(db_session)
+    assert (row.reserved_usd, row.cost_usd, row.cost_source) == (None, None, "unknown")
+
+
+async def test_the_budget_covers_the_search_allowance(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime]
+) -> None:
+    await set_policy(db_session, monthly_budget_usd=Decimal("0.5"))
+    with pytest.raises(gateway.GatewayRejectionError) as caught:
+        await run_research()
+    assert caught.value.error.category == AiErrorCategory.BUDGET_EXCEEDED
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        (AiProvider.OPENAI, "gpt-test"),
+        (AiProvider.XAI, "grok-4.7"),
+        (AiProvider.OPENROUTER, "anthropic/claude-sonnet-5"),
+        (AiProvider.ANTHROPIC, "claude-unlisted"),
+    ],
+)
+async def test_a_model_without_web_tools_is_refused_before_anything(
+    db_session: AsyncSession, provider: AiProvider, model: str, httpx_mock: HTTPXMock
+) -> None:
+    async def hook() -> None:
+        raise AssertionError("the audit hook ran")
+
+    with pytest.raises(gateway.GatewayRejectionError) as caught:
+        await run_research(model, provider=provider, before_dispatch=hook)
+    assert caught.value.status_code == 409
+    assert caught.value.error.category == AiErrorCategory.WEB_RESEARCH_UNSUPPORTED
+    assert "claude-sonnet-5" in caught.value.error.message
+    assert httpx_mock.get_requests() == []
+    assert await records(db_session) == []
+
+
+async def test_the_writer_never_gets_tools(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(
+        url=MESSAGES_URL,
+        json={"content": [{"type": "text", "text": "x"}], "stop_reason": "refusal"},
+    )
+    outcome = await run(
+        action=AiAction.REPORT_WRITE,
+        provider=AiProvider.ANTHROPIC,
+        model=WEB_MODEL,
+        prompt="prompt",
+        approved=mint_test_approval(
+            provider=AiProvider.ANTHROPIC, model=WEB_MODEL, content="prompt"
+        ),
+    )
+    sent = httpx_mock.get_request()
+    assert sent is not None and "tools" not in json.loads(sent.content)
+    assert outcome.incomplete == AiErrorCategory.MODEL_REFUSED
+    (row,) = await records(db_session)
+    assert (row.status, row.billable) == ("succeeded", "yes")
+
+
+@pytest.mark.parametrize(("limit", "sent_limit"), [(16000, 1024), (256, 256)])
+async def test_an_inference_test_stays_small_whatever_the_limit(
+    db_session: AsyncSession,
+    configured: None,
+    clock: list[datetime],
+    httpx_mock: HTTPXMock,
+    limit: int,
+    sent_limit: int,
+) -> None:
+    await set_price(db_session, input_price=Decimal(0), output_price=EXPENSIVE)
+    await set_policy(db_session, max_output_tokens=limit)
+    ok_response(httpx_mock)
+    await run()
+    sent = httpx_mock.get_request()
+    assert sent is not None
+    assert json.loads(sent.content)["max_completion_tokens"] == sent_limit
+    (row,) = await records(db_session)
+    assert row.reserved_usd == Decimal(sent_limit) / 1000
+    assert gateway.default_policy().max_output_tokens == 16000

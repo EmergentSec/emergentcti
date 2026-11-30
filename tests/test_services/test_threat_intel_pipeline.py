@@ -320,7 +320,7 @@ def test_saved_json_report_holds_no_link_credentials(tmp_path: Path, monkeypatch
 def test_title_and_footer_helpers() -> None:
     body = "# CVE-2026-1 — Title\n\n## Executive Summary\n\nHello world.\n\n## Next\n\nx\n"
     assert pipeline._title_from_markdown(body, "fallback") == "CVE-2026-1 — Title"
-    assert pipeline._summary_from_markdown(body) == "Hello world."
+    assert pipeline.summary_from_markdown(body) == "Hello world."
     with_footer = body + "\nMISTAKES: none\nFRICTION: none\nWISHES: none\n"
     cleaned = feed_text.strip_telemetry_footer(with_footer)
     assert "MISTAKES" not in cleaned

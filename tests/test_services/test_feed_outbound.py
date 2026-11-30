@@ -151,7 +151,11 @@ async def test_writer_gets_item_and_research_as_two_blocks(db_session, admin) ->
     approved = await writer_for(db_session, admin, research)
     item_block, research_block = payloads(approved.content)
     assert item_block["title"] == "CVE-2026-12345: Example"
-    assert research_block == {"kind": "research_output", "research": "Summary: RESEARCH-MARK\n"}
+    assert research_block == {
+        "kind": "research_output",
+        "research": "Summary: RESEARCH-MARK\n",
+        "retrieved_sources": ["https://vendor.example/advisory"],
+    }
     assert "RESEARCH-MARK" not in BLOCK.sub("", approved.content)
     assert approved.item_refs == (OutboundRef(type="feed_item", id=str(item.id)),)
 
@@ -244,10 +248,24 @@ async def test_restricted_or_unspecified_items_are_refused(db_session, admin, tl
         await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
 
 
-@pytest.mark.parametrize("tlp", ["clear", "green"])
-async def test_clear_and_green_items_are_allowed(db_session, admin, tlp) -> None:
-    item = await add_item(db_session, tlp=tlp)
-    await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+async def test_a_clear_item_is_allowed_with_web_tools(db_session, admin) -> None:
+    item = await add_item(db_session, tlp="clear")
+    approved = await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+    assert approved.web_tools is True
+
+
+async def test_a_green_item_is_refused_web_research(db_session, admin) -> None:
+    """Queries and page requests would leave the community it is limited to."""
+    item = await add_item(db_session, tlp="green")
+    with pytest.raises(outbound.WebResearchRestrictedError) as caught:
+        await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
+    assert caught.value.category == "web_research_restricted"
+
+
+async def test_a_clear_item_whose_text_says_green_is_refused(db_session, admin) -> None:
+    item = await add_item(db_session, tlp="clear", description="TLP:GREEN")
+    with pytest.raises(outbound.WebResearchRestrictedError):
+        await outbound.approve_feed_research(db_session, admin, PROVIDER, "gpt-r", item.id)
 
 
 @pytest.mark.parametrize("field", ["title", "description"])
@@ -312,8 +330,8 @@ async def test_a_deleted_user_is_refused(db_session, admin) -> None:
 
 async def test_tightened_configuration_applies_at_send_time(db_session, admin, feed_config) -> None:
     feed = {"name": "Partner", "url": "https://p.example"}
-    item = await add_item(db_session, source_name="Partner", item_type="feed", tlp="green")
-    feed_config({**feed, "tlp": "green"})
+    item = await add_item(db_session, source_name="Partner", item_type="feed", tlp="clear")
+    feed_config({**feed, "tlp": "clear"})
     research = await research_for(db_session, admin, item)
     feed_config({**feed, "tlp": "amber"})
     with pytest.raises(SharingForbiddenError):

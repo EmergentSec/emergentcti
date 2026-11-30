@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from cti.schemas.ai import AiErrorCategory, AiModel
 from cti.services.ai.base import (
+    COMPLETION_TIMEOUT_SECONDS,
     AdapterUsage,
     AiAdapterError,
     AiProviderAdapter,
+    CompletionOptions,
     make_ai_error,
     parse_json,
     sorted_models,
@@ -62,8 +64,10 @@ class OpenAiAdapter(AiProviderAdapter):
         prompt: str,
         max_output_tokens: int,
         *,
-        timeout: float = 180.0,
+        timeout: float = COMPLETION_TIMEOUT_SECONDS,
+        options: CompletionOptions | None = None,
     ) -> AdapterUsage:
+        self._require_web_support(model, options)
         return await self._post_message(
             f"{self._BASE_URL}/chat/completions",
             headers=self._headers(api_key),

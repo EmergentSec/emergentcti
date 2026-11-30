@@ -122,7 +122,7 @@ async def test_policy_defaults_and_guarantee(client: AsyncClient) -> None:
     body = response.json()
     assert {k: v for k, v in body.items() if k != "updated_at"} == {
         "monthly_budget_usd": None,
-        "max_output_tokens": 1024,
+        "max_output_tokens": 16000,
         "max_concurrent_requests": 2,
         "max_requests_per_minute": 10,
         "unpriced_model_policy": "block",
@@ -149,7 +149,7 @@ async def test_policy_update_is_full_replacement_and_audited(
         "ai_usage_policy",
         "policy",
     )
-    assert first.summary["before"]["max_output"] == 1024
+    assert first.summary["before"]["max_output"] == 16000
     assert first.summary["after"] == {
         "monthly_budget_usd": "10.5000",
         "max_output": 256,

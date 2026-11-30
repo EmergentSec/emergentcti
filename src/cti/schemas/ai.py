@@ -38,6 +38,12 @@ class AiErrorCategory(enum.StrEnum):
     MODEL_BLOCKED_UNPRICED = "model_blocked_unpriced"
     SHARING_FORBIDDEN = "sharing_forbidden"
     SHARING_NOT_APPROVED = "sharing_not_approved"
+    # Web research (#44). They never occur on ``check`` either.
+    WEB_RESEARCH_UNSUPPORTED = "web_research_unsupported"
+    WEB_RESEARCH_RESTRICTED = "web_research_restricted"
+    RESEARCH_NOT_PERFORMED = "research_not_performed"
+    RESEARCH_INCOMPLETE = "research_incomplete"
+    MODEL_REFUSED = "model_refused"
 
 
 class AiModel(BaseModel):
@@ -85,6 +91,8 @@ class AiSettings(BaseModel):
     providers: list[AiProviderStatus]
     default: AiDefault | None
     roles: AiModelRoles
+    #: Whether the research model can search the web; None when none is chosen.
+    research_web_search: bool | None
 
 
 class AiModelList(BaseModel):

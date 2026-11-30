@@ -706,7 +706,9 @@ class AiRequestAudit:
         )
         await asyncio.shield(self._initiated)
 
-    async def finish(self, error_code: str | None) -> None:
+    async def finish(
+        self, error_code: str | None, results: Mapping[str, object] | None = None
+    ) -> None:
         """Write the terminal event, even if the caller is cancelled meanwhile.
 
         A task, as in the gateway: an anyio shield stops neither a native
@@ -714,20 +716,25 @@ class AiRequestAudit:
         """
         if self._initiated is None:  # The provider was not contacted.
             return
-        event = self._finish(self._initiated, error_code)
+        event = self._finish(self._initiated, error_code, results or {})
         if error_code is None:
             await asyncio.shield(_keep(event))
         else:
             await write_failure(event)
 
-    async def _finish(self, initiated: asyncio.Task[Disclosure], error_code: str | None) -> None:
+    async def _finish(
+        self,
+        initiated: asyncio.Task[Disclosure],
+        error_code: str | None,
+        results: Mapping[str, object],
+    ) -> None:
         try:
             disclosure = await initiated
         except Exception:  # Not written (logged there), so nothing to terminate.
             return
         await disclosure.record_outcome(
             AuditOutcome.SUCCEEDED if error_code is None else AuditOutcome.FAILED,
-            {**self.meta, "error_code": error_code},
+            {**self.meta, **results, "error_code": error_code},
         )
 
     async def finish_unexpected(self, error_code: str = "internal_error") -> None:
@@ -737,7 +744,7 @@ class AiRequestAudit:
         may be stuck): the terminal event follows on its own once it commits.
         """
         if self._initiated is not None and not self._initiated.done():
-            _keep(self._finish(self._initiated, error_code))
+            _keep(self._finish(self._initiated, error_code, {}))
             return
         with suppress(asyncio.CancelledError):
             await self.finish(error_code)

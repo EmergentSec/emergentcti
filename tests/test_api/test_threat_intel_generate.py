@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import uuid
 from datetime import UTC, datetime
@@ -24,8 +25,15 @@ from cti.models.user import User, UserRole
 from cti.schemas.ai import AiErrorCategory
 from cti.services import audit
 from cti.services.ai import gateway
-from cti.services.ai.base import AdapterUsage, AiAdapterError, make_ai_error
+from cti.services.ai.base import (
+    AdapterUsage,
+    AiAdapterError,
+    CompletionOptions,
+    WebActivity,
+    make_ai_error,
+)
 from cti.services.threat_intel import pipeline
+from tests.approval_helpers import TEST_WEB
 from tests.policy_helpers import non_admin_client
 
 if TYPE_CHECKING:
@@ -48,18 +56,32 @@ class FakeAdapter:
         self.replies: dict[str, Any] = {"gpt-research": RESEARCH, "gpt-writer": REPORT}
         self.after_research: Any = None
         self.truncated: set[str] = set()
+        self.incomplete: dict[str, AiErrorCategory] = {}
+        self.options: list[CompletionOptions] = []
+        self.web: WebActivity = TEST_WEB
+        self.supported = True
+
+    def supports_web_research(self, model: str) -> bool:
+        return self.supported
 
     async def complete(
-        self, api_key: str, model: str, prompt: str, max_output_tokens: int, **_: Any
+        self, api_key: str, model: str, prompt: str, max_output_tokens: int, **kwargs: Any
     ) -> AdapterUsage:
         self.calls.append((model, prompt))
+        self.options.append(kwargs["options"])
         reply = self.replies[model]
         if isinstance(reply, BaseException):
             raise reply
         if model == "gpt-research" and self.after_research is not None:
             await self.after_research()
         return AdapterUsage(
-            input_tokens=10, output_tokens=5, text=reply, truncated=model in self.truncated
+            input_tokens=10,
+            output_tokens=5,
+            text=reply,
+            truncated=model in self.truncated,
+            incomplete=self.incomplete.get(model),
+            stop_reason="end_turn",
+            web=self.web if model == "gpt-research" else None,
         )
 
     @property
@@ -296,6 +318,7 @@ async def test_restricted_item_sends_nothing(
     response = await admin.post(URL, json=body(item))
     assert response.status_code == 403
     assert response.json()["category"] == "sharing_forbidden"
+    assert "reason" not in response.json()
     assert adapter.calls == []
     assert await rows(db_session, AiUsageRecord) == []
     assert [e.outcome for e in await ai_events(db_session)] == ["failed"]
@@ -414,6 +437,7 @@ async def test_marked_research_never_reaches_the_writer(
     response = await admin.post(URL, json=body(item))
     assert response.status_code == 403
     assert response.json()["category"] == "sharing_forbidden"
+    assert response.json()["reason"] == "research_marking"
     assert adapter.models == ["gpt-research"]
     assert await rows(db_session, Report) == []
     records = await rows(db_session, AiUsageRecord)
@@ -951,3 +975,132 @@ async def test_hung_terminal_write_does_not_hold_the_response(
     assert await outcomes() == [("initiated", None), ("failed", code)]
     assert len(await generate_events(db_session)) == 1
     assert await rows(db_session, Report) == []
+
+
+# ── Web research ───────────────────────────────────────────────────────────
+
+SOURCES = "## Sources retrieved during research"
+
+
+async def test_only_research_gets_web_tools_and_the_audit_says_so(
+    admin, db_session, configured, item, adapter
+) -> None:
+    assert (await admin.post(URL, json=body(item))).status_code == 200
+    assert adapter.options == [
+        CompletionOptions(web_tools=True, effort="medium"),
+        CompletionOptions(web_tools=False, effort="medium"),
+    ]
+    events = await ai_events(db_session)
+    assert [
+        (e.summary.get("web_tools"), e.summary.get("searches"), e.summary.get("fetches"))
+        for e in events
+    ] == [(True, None, None), (True, 2, 1), (None, None, None), (None, None, None)]
+
+
+async def test_a_green_item_is_refused_before_anything_is_sent(
+    admin, db_session, configured, item, adapter
+) -> None:
+    item.tlp = "green"
+    await db_session.commit()
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "web_research_restricted"
+    assert "TLP:GREEN" in response.json()["message"]
+    assert adapter.calls == []
+    assert await rows(db_session, AiUsageRecord) == []
+    assert [e.summary["error_code"] for e in await ai_events(db_session)] == [
+        "web_research_restricted"
+    ]
+
+
+async def test_a_model_without_web_tools_is_refused_before_anything_is_sent(
+    admin, db_session, configured, item, adapter
+) -> None:
+    adapter.supported = False
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 409
+    assert response.json()["category"] == "web_research_unsupported"
+    assert adapter.calls == []
+    assert await rows(db_session, AiUsageRecord) == []
+    assert await generate_events(db_session) == [
+        ("failed", {"reason": "web_research_unsupported", "status": 409})
+    ]
+
+
+@pytest.mark.parametrize(("model", "sent"), [("gpt-research", 1), ("gpt-writer", 2)])
+@pytest.mark.parametrize(
+    "category",
+    [
+        AiErrorCategory.RESEARCH_NOT_PERFORMED,
+        AiErrorCategory.RESEARCH_INCOMPLETE,
+        AiErrorCategory.MODEL_REFUSED,
+        AiErrorCategory.PROVIDER_ERROR,
+    ],
+)
+async def test_an_incomplete_answer_saves_no_report_and_stays_accounted(
+    admin, db_session, configured, item, adapter, model, sent, category
+) -> None:
+    adapter.incomplete = {model: category}
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 502
+    assert response.json()["category"] == category.value
+    assert len(adapter.calls) == sent
+    assert await rows(db_session, Report) == []
+    records = await rows(db_session, AiUsageRecord)
+    assert [(r.status, r.billable) for r in records] == [("succeeded", "yes")] * sent
+    last = (await ai_events(db_session))[-1]
+    assert (last.outcome, last.summary["error_code"]) == ("failed", category.value)
+
+
+async def test_a_refused_run_is_logged_without_queries_urls_or_text(
+    admin, db_session, configured, item, adapter, caplog
+) -> None:
+    adapter.incomplete = {"gpt-research": AiErrorCategory.RESEARCH_NOT_PERFORMED}
+    adapter.web = dataclasses.replace(
+        TEST_WEB, searches=0, fetches=0, retrieved=False, tool_errors=("unavailable",) * 2
+    )
+    await admin.post(URL, json=body(item))
+    [line] = [m for m in caplog.messages if "threat_research" in m]
+    for part in ("research_not_performed", "end_turn", "unavailable", "searches=0", "fetches=0"):
+        assert part in line
+    for secret in ("RESEARCH-MARK", "FEED-BODY-MARK", "vendor.example", "CVE-2026-1"):
+        assert secret not in caplog.text
+    last = (await ai_events(db_session))[-1]
+    assert (last.summary["searches"], last.summary["fetches"]) == (0, 0)
+
+
+async def test_a_failed_call_is_logged_with_its_category(
+    admin, configured, item, adapter, caplog
+) -> None:
+    adapter.replies["gpt-research"] = AiAdapterError(
+        make_ai_error(AiErrorCategory.PROVIDER_ERROR, status_code=400), status_code=400
+    )
+    await admin.post(URL, json=body(item))
+    [line] = [m for m in caplog.messages if "threat_research" in m]
+    assert "provider_error" in line and "HTTP 400" in line
+
+
+async def test_the_report_ends_with_the_sources_the_tools_returned(
+    admin, db_session, configured, item, adapter
+) -> None:
+    await admin.post(URL, json=body(item))
+    [report] = await rows(db_session, Report)
+    assert report.content.endswith(
+        f"REPORT-MARK.\n\n{SOURCES}\n\n- <https://vendor.example/advisory>\n"
+    )
+
+
+async def test_no_source_is_said_plainly(admin, db_session, configured, item, adapter) -> None:
+    adapter.web = dataclasses.replace(TEST_WEB, sources=())
+    await admin.post(URL, json=body(item))
+    [report] = await rows(db_session, Report)
+    assert report.content.endswith(f"{SOURCES}\n\nNo page was opened or cited.\n")
+
+
+async def test_a_marking_in_a_source_url_never_reaches_the_writer(
+    admin, db_session, configured, item, adapter
+) -> None:
+    adapter.web = dataclasses.replace(TEST_WEB, sources=("https://first.example/tlp/",))
+    response = await admin.post(URL, json=body(item))
+    assert response.json()["reason"] == "research_marking"
+    assert adapter.models == ["gpt-research"]

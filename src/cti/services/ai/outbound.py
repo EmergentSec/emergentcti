@@ -29,6 +29,7 @@ from cti.models.api_key import ApiKey
 from cti.models.observable import Observable
 from cti.models.report import Report
 from cti.models.threat_intel import ThreatIntelItem
+from cti.models.tlp import Tlp
 from cti.models.user import User, UserRole
 from cti.schemas.ai import AiErrorCategory
 from cti.schemas.ai_outbound import OutboundPreview, OutboundPreviewItem
@@ -59,7 +60,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.elements import ColumnElement
 
     from cti.core.dependencies import AuthSubject
-    from cti.models.tlp import Tlp
+    from cti.services.ai.base import WebActivity
     from cti.services.ai.gateway import InferenceOutcome
     from cti.services.ai.outbound_types import PreviewItemType
 
@@ -147,6 +148,17 @@ class SharingForbiddenError(OutboundApprovalError):
 class SharingNotApprovedError(OutboundApprovalError):
     def __init__(self) -> None:
         super().__init__(SHARING_NOT_APPROVED)
+
+
+class WebResearchRestrictedError(OutboundApprovalError):
+    """Web research would carry content beyond the community its marking allows."""
+
+    def __init__(self) -> None:
+        super().__init__(AiErrorCategory.WEB_RESEARCH_RESTRICTED.value)
+
+
+class ResearchMarkedError(SharingForbiddenError):
+    """The research text, not the item, mentions a sharing marking."""
 
 
 def _utcnow() -> datetime:
@@ -273,6 +285,7 @@ def _seal_approval(
     digest: str,
     content: str,
     item_refs: tuple[OutboundRef, ...],
+    web_tools: bool,
 ) -> ApprovedOutbound:
     refs = [[ref.type, ref.id] for ref in item_refs]
     return ApprovedOutbound(
@@ -281,7 +294,8 @@ def _seal_approval(
         digest=digest,
         content=content,
         item_refs=item_refs,
-        seal=_seal("approval", provider.value, model, digest, content, refs),
+        web_tools=web_tools,
+        seal=_seal("approval", provider.value, model, digest, content, refs, web_tools),
     )
 
 
@@ -296,6 +310,8 @@ def approval_is_sealed(approved: object) -> bool:
         texts.extend(text for ref in refs for text in ref)
         if type(approved.provider) is not AiProvider or any(type(t) is not str for t in texts):
             return False
+        if type(approved.web_tools) is not bool:
+            return False
         return _seal_matches(
             approved.seal,
             "approval",
@@ -304,16 +320,37 @@ def approval_is_sealed(approved: object) -> bool:
             approved.digest,
             approved.content,
             refs,
+            approved.web_tools,
         )
     except (AttributeError, TypeError, ValueError):
         return False
 
 
+def _web_fields(web: WebActivity | None) -> list[object] | None:
+    if web is None:
+        return None
+    return [web.searches, web.fetches, web.retrieved, list(web.sources)]
+
+
 def seal_outcome(
-    approved: ApprovedOutbound, *, record_id: uuid.UUID, text: str | None, truncated: bool
+    approved: ApprovedOutbound,
+    *,
+    record_id: uuid.UUID,
+    text: str | None,
+    truncated: bool,
+    incomplete: AiErrorCategory | None,
+    web: WebActivity | None,
 ) -> str:
     """Seal a provider's answer to ``approved``. Only the gateway may call this."""
-    return _seal("outcome", approved.seal, str(record_id), text, truncated)
+    return _seal(
+        "outcome",
+        approved.seal,
+        str(record_id),
+        text,
+        truncated,
+        None if incomplete is None else incomplete.value,
+        _web_fields(web),
+    )
 
 
 def _outcome_is_sealed(approved: ApprovedOutbound, outcome: InferenceOutcome) -> bool:
@@ -325,6 +362,8 @@ def _outcome_is_sealed(approved: ApprovedOutbound, outcome: InferenceOutcome) ->
             str(outcome.record_id),
             outcome.text,
             outcome.truncated,
+            None if outcome.incomplete is None else outcome.incomplete.value,
+            _web_fields(outcome.web),
         )
     except (AttributeError, TypeError, ValueError):
         return False
@@ -341,6 +380,7 @@ def _research_is_sealed(research: object) -> bool:
             str(research.item_id),
             research.item_fingerprint,
             research.text,
+            list(research.sources),
         )
     except (AttributeError, TypeError, ValueError):
         return False
@@ -636,6 +676,7 @@ async def approve(
         digest=digest,
         content=preview.content,
         item_refs=included_refs,
+        web_tools=False,
     )
 
 
@@ -752,7 +793,14 @@ def _fingerprint(payload: dict[str, Any]) -> str:
 
 
 def _feed_digest(
-    stage: str, provider: AiProvider, model: str, actor_id: str, content: str, item_id: str
+    stage: str,
+    provider: AiProvider,
+    model: str,
+    actor_id: str,
+    content: str,
+    item_id: str,
+    *,
+    web_tools: bool,
 ) -> str:
     # No expiry window: the approval is used at once, within the same request.
     return _digest(
@@ -761,7 +809,10 @@ def _feed_digest(
         actor_id=actor_id,
         content=content,
         expires_unix=0,
-        item_states=[("feed_item", item_id, stage)],
+        item_states=[
+            ("feed_item", item_id, stage),
+            ("web_tools", "", "enabled" if web_tools else "disabled"),
+        ],
     )
 
 
@@ -777,12 +828,22 @@ def _approve_feed(
     content = (
         f"{instructions}\n\nToday's date (UTC): {_utcnow():%Y-%m-%d}\n\n{_render_content(payloads)}"
     )
+    web_tools = stage == _STAGE_RESEARCH
     return _seal_approval(
         provider=provider,
         model=model,
-        digest=_feed_digest(stage, provider, model, _actor_id(auth), content, str(item_id)),
+        digest=_feed_digest(
+            stage,
+            provider,
+            model,
+            _actor_id(auth),
+            content,
+            str(item_id),
+            web_tools=web_tools,
+        ),
         content=content,
         item_refs=(OutboundRef(type="feed_item", id=str(item_id)),),
+        web_tools=web_tools,
     )
 
 
@@ -796,11 +857,14 @@ async def approve_feed_research(
     """Approve sending one server-held feed item to the research model.
 
     The interactive admin's click is the authorization. Raises
-    :class:`FeedItemNotFoundError`, :class:`SharingForbiddenError` (TLP) or
+    :class:`FeedItemNotFoundError`, :class:`SharingForbiddenError` (TLP),
+    :class:`WebResearchRestrictedError` (not CLEAR: the model searches the web) or
     :class:`SharingNotApprovedError` (API key or non-admin).
     """
     await _require_current_admin(db, auth)
     payload = await _shareable_feed_payload(db, item_id)
+    if payload["tlp"] != marking_key(Tlp.CLEAR):
+        raise WebResearchRestrictedError
     return _approve_feed(
         auth, _STAGE_RESEARCH, provider, model, item_id, _skill(_RESEARCH_SKILL), [payload]
     )
@@ -827,11 +891,15 @@ def feed_research(
         _actor_id(auth),
         approved.content,
         item_id,
+        web_tools=True,
     )
     if not hmac.compare_digest(expected, approved.digest):
         raise SharingNotApprovedError
     text = answer_text(outcome.text)
-    if not outcome.ok or outcome.truncated or not text:
+    web = outcome.web
+    if not outcome.ok or outcome.truncated or outcome.incomplete is not None or not text:
+        raise SharingNotApprovedError
+    if web is None or not web.retrieved:
         raise SharingNotApprovedError
     actor_id = _actor_id(auth)
     fingerprint = _content_fingerprint(approved.content)
@@ -840,7 +908,15 @@ def feed_research(
         item_id=uuid.UUID(item_id),
         item_fingerprint=fingerprint,
         text=text,
-        seal=_seal("research", actor_id, str(uuid.UUID(item_id)), fingerprint, text),
+        sources=web.sources,
+        seal=_seal(
+            "research",
+            actor_id,
+            str(uuid.UUID(item_id)),
+            fingerprint,
+            text,
+            list(web.sources),
+        ),
     )
 
 
@@ -878,13 +954,14 @@ async def approve_feed_writer(
     # "tlp" is this application's own value, not text.
     fields = [value for key, value in payload.items() if key != "tlp" and isinstance(value, str)]
     marking = await asyncio.to_thread(
-        feed_item_marking, str(payload["tlp"]), research.text, *fields
+        feed_item_marking, str(payload["tlp"]), research.text, *research.sources, *fields
     )
     if not is_shareable(marking, EXTERNAL_AI):
-        raise SharingForbiddenError
+        raise ResearchMarkedError
     research_payload = {
         "kind": "research_output",
         "research": _feed_text(research.text, FEED_RESEARCH_MAX_CHARS),
+        "retrieved_sources": [_feed_text(url, FEED_FIELD_MAX_CHARS) for url in research.sources],
     }
     return _approve_feed(
         auth,

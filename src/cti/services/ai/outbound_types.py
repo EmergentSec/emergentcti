@@ -43,6 +43,8 @@ class ApprovedOutbound:
     digest: str
     content: str
     item_refs: tuple[OutboundRef, ...]
+    #: Whether the provider may search the web for this call. Only feed research.
+    web_tools: bool
     seal: str = field(repr=False)
 
 
@@ -59,4 +61,6 @@ class FeedResearch:
     #: The item as it was sent; the writer stage refuses a changed item.
     item_fingerprint: str
     text: str = field(repr=False)
+    #: From the provider's tool results, never from what the model wrote.
+    sources: tuple[str, ...] = field(repr=False)
     seal: str = field(repr=False)

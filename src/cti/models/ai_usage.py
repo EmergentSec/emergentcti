@@ -76,8 +76,8 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-#: Defaults written by migration 011 and used when the singleton is missing.
-DEFAULT_MAX_OUTPUT_TOKENS = 1024
+#: Defaults written by migrations 011 and 014 and used when the singleton is missing.
+DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 DEFAULT_MAX_CONCURRENT_REQUESTS = 2
 DEFAULT_MAX_REQUESTS_PER_MINUTE = 10
 

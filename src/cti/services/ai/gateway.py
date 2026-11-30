@@ -52,7 +52,9 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
 from cti.core.security import decrypt_config
+from cti.models.ai import AiProvider
 from cti.models.ai_usage import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     AiAction,
     AiModelPricing,
     AiUsagePolicy,
@@ -65,12 +67,14 @@ from cti.models.ai_usage import (
 )
 from cti.models.audit import ActorType
 from cti.schemas.ai import AiErrorCategory
+from cti.services.ai.anthropic_web import MAX_SEARCHES
 from cti.services.ai.base import (
     COMPLETION_TIMEOUT_SECONDS,
     INFERENCE_PROMPT,
     REQUEST_TIMEOUT_SECONDS,
     AdapterUsage,
     AiAdapterError,
+    CompletionOptions,
     make_ai_error,
 )
 from cti.services.ai.outbound import approval_is_sealed, seal_outcome
@@ -85,9 +89,8 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import InstrumentedAttribute
     from sqlalchemy.sql.elements import ColumnElement
 
-    from cti.models.ai import AiProvider
     from cti.schemas.ai import AiError
-    from cti.services.ai.base import AiProviderAdapter
+    from cti.services.ai.base import AiProviderAdapter, WebActivity
     from cti.services.audit import Actor
 
     SessionContextFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
@@ -110,13 +113,24 @@ RELEASE_WAIT_SECONDS = 5.0
 #: A ``reserved`` record older than this is presumed orphaned (process crash):
 #: it stops counting toward concurrency but its reservation still counts as spend.
 #: Must exceed pre-dispatch + longest dispatch + grace + settlement margin
-#: (20 + 180 + 5 + 30 < 240), or a live request would stop counting.
+#: (20 + 300 + 5 + 30 < 360), or a live request would stop counting.
 STALE_RESERVATION_AFTER = timedelta(
     seconds=max(REQUEST_TIMEOUT_SECONDS, COMPLETION_TIMEOUT_SECONDS) + 60
 )
 RATE_WINDOW = timedelta(seconds=60)
 #: Extra input tokens allowed for per-message framing in the reservation bound.
 INPUT_TOKEN_OVERHEAD = 64
+#: The effort asked of models that support it. Medium: ``low`` makes fewer tool calls.
+COMPLETION_EFFORT = "medium"
+#: An inference test needs no more, whatever the policy allows reports.
+INFERENCE_TEST_MAX_OUTPUT_TOKENS = 1024
+#: Reserved for the tool results a research call reads. An **allowance**, not a
+#: bound: no provider documents a limit on the size of search results, and the
+#: search loop bills them again in every round.
+WEB_INPUT_ALLOWANCE_TOKENS = 150_000
+#: The only built-in price: Anthropic's $10 per 1,000 searches (2026-11-30).
+#: platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
+WEB_SEARCH_USD: dict[AiProvider, Decimal] = {AiProvider.ANTHROPIC: Decimal("0.01")}
 ACTIONS_IN_SCOPE: tuple[AiAction, ...] = tuple(AiAction)
 
 _PER_MTOK = Decimal(1_000_000)
@@ -206,6 +220,10 @@ class InferenceOutcome:
     cost_source: CostSource = CostSource.UNKNOWN
     text: str | None = None
     truncated: bool = False
+    #: Why a complete HTTP answer must not be used; see :class:`AdapterUsage`.
+    incomplete: AiErrorCategory | None = None
+    stop_reason: str | None = None
+    web: WebActivity | None = None
     #: Binds this answer to the approval it answers (``outbound.seal_outcome``).
     seal: str | None = field(default=None, repr=False)
 
@@ -238,32 +256,58 @@ def input_token_upper_bound(prompt: str) -> int:
 
 
 def reservation_upper_bound(
-    prompt: str, max_output_tokens: int, pricing: Pricing | None
+    prompt: str,
+    max_output_tokens: int,
+    pricing: Pricing | None,
+    *,
+    web_search_usd: Decimal | None = None,
 ) -> Decimal | None:
     """The most this request can cost, or None when the model is unpriced.
 
-    Rounded up, so the reservation never understates the bound.
+    Rounded up, so the reservation never understates the bound. With web tools
+    (``web_search_usd``, the price of one search) it is an allowance, not a bound.
     """
     if pricing is None:
         return None
+    input_tokens = input_token_upper_bound(prompt)
+    if web_search_usd is not None:
+        input_tokens += WEB_INPUT_ALLOWANCE_TOKENS
     total = (
-        Decimal(input_token_upper_bound(prompt)) * pricing.input_usd_per_mtok
+        Decimal(input_tokens) * pricing.input_usd_per_mtok
         + Decimal(max_output_tokens) * pricing.output_usd_per_mtok
     ) / _PER_MTOK
+    if web_search_usd is not None:
+        total += MAX_SEARCHES * web_search_usd
     return _usd(total, ROUND_CEILING)
 
 
+def output_limit(action: AiAction, policy_limit: int) -> int:
+    if action is AiAction.INFERENCE_TEST:
+        return min(policy_limit, INFERENCE_TEST_MAX_OUTPUT_TOKENS)
+    return policy_limit
+
+
 def estimate_cost(
-    input_tokens: int | None, output_tokens: int | None, pricing: Pricing | None
+    input_tokens: int | None,
+    output_tokens: int | None,
+    pricing: Pricing | None,
+    *,
+    web: WebActivity | None = None,
+    web_search_usd: Decimal | None = None,
 ) -> Decimal | None:
-    """A local estimate, only when both counts are known and the model is priced."""
+    """A local estimate, only when all counts are known and the model is priced."""
     if pricing is None or input_tokens is None or output_tokens is None:
         return None
+    fees = Decimal(0)
+    if web_search_usd is not None:
+        if web is None or web.billed_searches is None:
+            return None
+        fees = web.billed_searches * web_search_usd
     total = (
         Decimal(input_tokens) * pricing.input_usd_per_mtok
         + Decimal(output_tokens) * pricing.output_usd_per_mtok
     ) / _PER_MTOK
-    return _usd(total)
+    return _usd(total + fees)
 
 
 def committed_amount() -> ColumnElement[Any]:
@@ -381,7 +425,7 @@ def default_policy() -> AiUsagePolicy:
     return AiUsagePolicy(
         id=1,
         monthly_budget_usd=None,
-        max_output_tokens=1024,
+        max_output_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
         max_concurrent_requests=2,
         max_requests_per_minute=10,
         unpriced_model_policy=UnpricedModelPolicy.BLOCK.value,
@@ -443,6 +487,9 @@ def require_approval(
         or approved.content != prompt
     ):
         raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
+    # Web tools belong to research: never anything else, and never research without.
+    if approved.web_tools is not (action is AiAction.THREAT_RESEARCH):
+        raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
 
 
 # ── Admission, release, reconcile ──────────────────────────────────────────
@@ -495,7 +542,10 @@ async def _admit(
             if recent >= policy.max_requests_per_minute:
                 raise GatewayRejectionError(429, AiErrorCategory.LOCAL_RATE_LIMITED)
 
-            reserved = reservation_upper_bound(prompt, policy.max_output_tokens, pricing)
+            limit = output_limit(action, policy.max_output_tokens)
+            reserved = reservation_upper_bound(
+                prompt, limit, pricing, web_search_usd=_web_search_usd(action, provider)
+            )
             if policy.monthly_budget_usd is not None:
                 start, end = month_bounds(*current_month(now))
                 committed = await committed_spend(db, start, end)
@@ -523,7 +573,7 @@ async def _admit(
                 started_at=now,
                 started_loop_time=loop_time,
                 credentials_encrypted=config.credentials_encrypted,
-                max_output_tokens=policy.max_output_tokens,
+                max_output_tokens=limit,
                 pricing=pricing,
             )
             await db.commit()
@@ -531,6 +581,14 @@ async def _admit(
             await db.rollback()
             raise
     return admitted
+
+
+def _web_search_usd(action: AiAction, provider: AiProvider) -> Decimal | None:
+    """The price of one search for an action that uses web tools, else None.
+
+    Only providers listed in :data:`WEB_SEARCH_USD` have web tools here.
+    """
+    return WEB_SEARCH_USD.get(provider) if action is AiAction.THREAT_RESEARCH else None
 
 
 async def _still_reserved(db_factory: SessionContextFactory, record_id: uuid.UUID) -> bool:
@@ -566,13 +624,20 @@ async def reconcile(
     pricing: Pricing | None,
     latency_ms: int | None,
     error_category: AiErrorCategory | None,
+    web_search_usd: Decimal | None = None,
 ) -> bool:
     """Settle a reservation. Returns False (and changes nothing) if it was
     already settled: a record is reconciled exactly once."""
     input_tokens = usage.input_tokens if usage is not None else None
     output_tokens = usage.output_tokens if usage is not None else None
     reported = input_tokens is not None or output_tokens is not None
-    cost = estimate_cost(input_tokens, output_tokens, pricing)
+    cost = estimate_cost(
+        input_tokens,
+        output_tokens,
+        pricing,
+        web=usage.web if usage is not None else None,
+        web_search_usd=web_search_usd,
+    )
     async with db_factory() as db:
         result = await db.execute(
             update(AiUsageRecord)
@@ -691,6 +756,10 @@ async def run_inference(
     """
     require_approval(action, provider, model, prompt, approved)
     provider_adapter = adapter if adapter is not None else get_adapter(provider)
+    web_tools = approved is not None and approved.web_tools
+    if web_tools and not provider_adapter.supports_web_research(model):
+        raise GatewayRejectionError(409, AiErrorCategory.WEB_RESEARCH_UNSUPPORTED)
+    web_search_usd = _web_search_usd(action, provider)
     admitted = await _admit(
         db_factory,
         actor=actor,
@@ -752,6 +821,7 @@ async def run_inference(
             pricing=admitted.pricing,
             latency_ms=latency_ms,
             error_category=error_category,
+            web_search_usd=web_search_usd,
         )
 
     # Adapter timeouts apply per network operation, so a slow response could
@@ -766,7 +836,12 @@ async def run_inference(
                 )
             else:
                 raw_usage = await provider_adapter.complete(
-                    api_key, model, prompt, admitted.max_output_tokens, timeout=timeout
+                    api_key,
+                    model,
+                    prompt,
+                    admitted.max_output_tokens,
+                    timeout=timeout,
+                    options=CompletionOptions(web_tools=web_tools, effort=COMPLETION_EFFORT),
                 )
     except TimeoutError:
         latency_ms = round((perf_counter() - started) * 1000)
@@ -799,7 +874,13 @@ async def run_inference(
     latency_ms = round((perf_counter() - started) * 1000)
     usage = raw_usage if isinstance(raw_usage, AdapterUsage) else AdapterUsage(None, None)
     await _shielded(settle(UsageStatus.SUCCEEDED, Billable.YES, usage, latency_ms, None))
-    cost = estimate_cost(usage.input_tokens, usage.output_tokens, admitted.pricing)
+    cost = estimate_cost(
+        usage.input_tokens,
+        usage.output_tokens,
+        admitted.pricing,
+        web=usage.web,
+        web_search_usd=web_search_usd,
+    )
     reported = usage.input_tokens is not None or usage.output_tokens is not None
     return InferenceOutcome(
         ok=True,
@@ -813,8 +894,18 @@ async def run_inference(
         cost_source=CostSource.ESTIMATED if cost is not None else CostSource.UNKNOWN,
         text=usage.text,
         truncated=usage.truncated,
+        incomplete=usage.incomplete,
+        stop_reason=usage.stop_reason,
+        web=usage.web,
         seal=(
-            seal_outcome(approved, record_id=record_id, text=usage.text, truncated=usage.truncated)
+            seal_outcome(
+                approved,
+                record_id=record_id,
+                text=usage.text,
+                truncated=usage.truncated,
+                incomplete=usage.incomplete,
+                web=usage.web,
+            )
             if approved is not None and action != AiAction.INFERENCE_TEST
             else None
         ),

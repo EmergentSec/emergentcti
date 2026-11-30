@@ -149,7 +149,7 @@ describe('threat-intel API', () => {
       { timeout: GENERATE_REPORT_TIMEOUT_MS },
     )
     // Two sequential provider calls, each allowed 180 s by the backend.
-    expect(GENERATE_REPORT_TIMEOUT_MS).toBeGreaterThan(2 * 180_000)
+    expect(GENERATE_REPORT_TIMEOUT_MS).toBeGreaterThan(2 * 300_000)
   })
 
   it('keeps the long timeout off the other calls', async () => {

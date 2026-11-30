@@ -215,6 +215,11 @@ async def get_settings(db: AsyncSession) -> AiSettings:
         providers=[_provider_status(provider, configured.get(provider)) for provider in AiProvider],
         default=default,
         roles=roles,
+        research_web_search=(
+            get_adapter(roles.research.provider).supports_web_research(roles.research.model)
+            if roles.research is not None
+            else None
+        ),
     )
 
 
@@ -526,7 +531,8 @@ async def inference_preview(
     """
     policy = await gateway.read_policy(db)
     pricing = await gateway.read_pricing(db, provider, model)
-    reserved = gateway.reservation_upper_bound(INFERENCE_PROMPT, policy.max_output_tokens, pricing)
+    limit = gateway.output_limit(AiAction.INFERENCE_TEST, policy.max_output_tokens)
+    reserved = gateway.reservation_upper_bound(INFERENCE_PROMPT, limit, pricing)
     decision: str = "allowed"
     if pricing is None and policy.unpriced_model_policy != UnpricedModelPolicy.PERMIT:
         decision = "blocked_unpriced"
@@ -542,7 +548,7 @@ async def inference_preview(
             "model": model,
             "action": AiAction.INFERENCE_TEST.value,
             "content": INFERENCE_PROMPT,
-            "max_output_tokens": policy.max_output_tokens,
+            "max_output_tokens": limit,
             "pricing_known": pricing is not None,
             "estimated_max_cost_usd": gateway.format_usd(reserved),
             "policy_decision": decision,
