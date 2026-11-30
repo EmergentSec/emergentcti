@@ -932,12 +932,12 @@ async def list_pricing(db: AsyncSession) -> AiModelPricingList:
         (AiProvider(row.provider), row.model): row
         for row in (await db.scalars(select(AiModelPricing))).all()
     }
-    selected = set()
+    selected: set[tuple[AiProvider, str]] = set()
     settings = await get_settings(db)
     for choice in (settings.default, settings.roles.research, settings.roles.writer):
         if choice is not None:
             selected.add((choice.provider, choice.model))
-    listed = set()
+    listed: set[tuple[AiProvider, str]] = set()
     for config in (await db.scalars(select(AiProviderConfig))).all():
         if config.provider in OFFICIAL_HOSTS:
             models = _cached_models(config) or fallback_models(config.provider)
