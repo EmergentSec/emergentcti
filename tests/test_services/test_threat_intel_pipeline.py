@@ -190,6 +190,12 @@ def test_category_markings_are_scanned(tag) -> None:
     assert pipeline.clean_item(raw, tlp="clear")["tlp"] == "red"
 
 
+def test_a_permissive_category_passes() -> None:
+    for tag in ({"term": "TLP:CLEAR"}, {"term": "CLEAR", "scheme": "TLP"}):
+        raw = {"source": "S", "title": "t", "raw": {"tags": [{"term": "news"}, tag]}}
+        assert pipeline.clean_item(raw, tlp="clear")["tlp"] == "clear"
+
+
 @pytest.mark.parametrize("raw", [None, [], "x", {"tags": None}, {"tags": [None, 5, {}]}])
 def test_unusable_categories_are_ignored(raw) -> None:
     assert pipeline.clean_item({"source": "S", "raw": raw}, tlp="clear")["tlp"] == "clear"

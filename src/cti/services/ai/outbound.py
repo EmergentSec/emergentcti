@@ -874,8 +874,12 @@ async def approve_feed_writer(
     payload = await _shareable_feed_payload(db, research.item_id)
     if not hmac.compare_digest(_fingerprint(payload), research.item_fingerprint):
         raise SharingNotApprovedError
-    # The whole text, not only what the limit lets through.
-    marking = await asyncio.to_thread(feed_item_marking, str(payload["tlp"]), research.text)
+    # The whole text, not only what the limit lets through, with the item's fields:
+    # "tlp" is this application's own value, not text.
+    fields = [value for key, value in payload.items() if key != "tlp" and isinstance(value, str)]
+    marking = await asyncio.to_thread(
+        feed_item_marking, str(payload["tlp"]), research.text, *fields
+    )
     if not is_shareable(marking, EXTERNAL_AI):
         raise SharingForbiddenError
     research_payload = {

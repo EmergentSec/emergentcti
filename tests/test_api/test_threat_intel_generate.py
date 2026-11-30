@@ -398,7 +398,13 @@ async def test_item_changed_between_stages_never_reaches_the_writer(
 
 
 @pytest.mark.parametrize(
-    "reply", ["TLP:RED\nRestricted research details.", "TLP:CLEAR or UNKNOWN", "See the TLP note."]
+    "reply",
+    [
+        "TLP:RED\nRestricted research details.",
+        "TLP:CLEAR or UNKNOWN",
+        "TLP:CLEAR (PINK)/RED",
+        "See the TLP note.",
+    ],
 )
 async def test_marked_research_never_reaches_the_writer(
     admin, db_session, configured, item, adapter, reply
@@ -421,6 +427,20 @@ async def test_marked_research_never_reaches_the_writer(
         ("threat_research", "succeeded", None),
         ("report_write", "failed", "sharing_forbidden"),
     ]
+
+
+async def test_continued_marking_in_an_item_sends_nothing(
+    admin, db_session, configured, item, adapter
+) -> None:
+    """The Codex case, stored CLEAR as an earlier version would have."""
+    item.description = "TLP:CLEAR (PINK)/RED"
+    await db_session.commit()
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_forbidden"
+    assert adapter.calls == []
+    assert await rows(db_session, AiUsageRecord) == []
+    assert await rows(db_session, Report) == []
 
 
 async def test_item_deleted_between_stages_is_404(

@@ -5,7 +5,7 @@ function takes time linear in its input (see ``tests/test_services/test_feed_tex
 Contract: ``docs/superpowers/specs/2026-11-29-threat-intel-one-click.md``.
 """
 # The look-alike table is the point.
-# ruff: noqa: RUF001, SIM905
+# ruff: noqa: RUF001
 
 from __future__ import annotations
 
@@ -71,17 +71,6 @@ def strip_invisible(value: str) -> str:
 # ── HTML ───────────────────────────────────────────────────────────────────
 
 _TAG_PATTERN = re.compile(r"</?([a-zA-Z][a-zA-Z0-9:-]*+)([^<>]*+)>")
-_INLINE_TAGS = frozenset(
-    "a abbr acronym b bdi bdo big cite code data del dfn em font i ins kbd label mark q rp rt "
-    "ruby s samp small span strike strong sub sup time tt u var wbr".split()
-)
-_BLOCK_TAGS = frozenset(
-    "address article aside audio blockquote body br button caption center col colgroup dd details "
-    "dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 "
-    "head header hgroup hr html iframe img input legend li link main map menu meta nav noscript "
-    "object ol option p picture pre section select source style script summary svg table tbody td "
-    "template textarea tfoot th thead title tr track ul video".split()
-)
 _UNESCAPE_ROUNDS = 8
 
 
@@ -94,20 +83,18 @@ def _unescape(value: str) -> str:
     return value
 
 
-def _split_comments(value: str) -> tuple[str, list[str]]:
-    """The text without HTML comments, and the comments. Not a regex: that is quadratic."""
+def _without_markup(value: str) -> str:
+    """Text without HTML comments and tags. Comments are not a regex: that is quadratic."""
     kept: list[str] = []
-    comments: list[str] = []
     position = 0
     while (start := value.find("<!--", position)) >= 0:
         end = value.find("-->", start + 4)
         if end < 0:
             break
         kept.append(value[position:start])
-        comments.append(value[start + 4 : end])
         position = end + 3
     kept.append(value[position:])
-    return "".join(kept), comments
+    return _TAG_PATTERN.sub("", "".join(kept))
 
 
 # ── Markings ───────────────────────────────────────────────────────────────
@@ -149,45 +136,29 @@ _LOOK_ALIKES: Mapping[int, str] = {
     ord("∶"): ":",
 }
 
-_WORD_PATTERN = re.compile(r"[a-z0-9]+")
-_VERSION_PATTERN = re.compile(r"v?\d{1,2}|v|ver|version")
-_LABEL_PATTERN = re.compile(r"tlps?(?:v?\d{1,2})?")
-#: A restrictive marking glued to preceding text ("sourceTLP:RED").
-_GLUED_PATTERN = re.compile(r"tlp\s{0,8}[:=]\s{0,8}(amber|red)(?![a-z0-9])")
 _MARKINGS: Mapping[str, Tlp] = {
     "white": Tlp.CLEAR,
     "clear": Tlp.CLEAR,
     "green": Tlp.GREEN,
     "amber": Tlp.AMBER,
-    "amberstrict": Tlp.AMBER_STRICT,
     "red": Tlp.RED,
 }
-_PERMISSIVE = frozenset({Tlp.CLEAR, Tlp.GREEN})
-_FILLERS = frozenset(
-    "level marking marked classification classified class label labeled labelled color colour code "
-    "designation rating status restriction is as at".split()
+#: Any TLP mention: the label, with a version, spelled out, or spaced; also a
+#: label running straight into a marking, whatever it is glued to.
+_MENTION = re.compile(
+    r"tlps?(?:v?\d{1,2})?(?![a-z0-9])"
+    r"|tlp[sv]?[^a-z]{0,12}(?:white|clear|green|amber|red)"
+    r"|traffic[^a-z0-9]{0,4}light[^a-z0-9]{0,4}protocol"
+    r"|(?<![a-z0-9])t[^a-z0-9]l[^a-z0-9]p(?![a-z0-9])"
 )
-_CONJUNCTIONS = frozenset("and or nor to through vs versus amp".split())
-#: Words that qualify the marking before them, even without a list separator.
-_QUALIFIERS = frozenset(
-    "unknown restricted confidential unspecified undetermined classified secret strict internal "
-    "private limited sensitive proprietary embargo embargoed pending tbd but except unless until "
-    "however though not only".split()
-)
-#: What may stand between a label and a permissive marking.
-_CONNECTORS = frozenset(":=-_/()[]{}|\"'`*‐‑‒–—―−>")
-_SENTENCE_ENDS = frozenset(".!?")
-_CLOSING = frozenset(")]}")
-#: What may follow a permissive marking without continuing it into a list, next
-#: to whitespace. Any other character (``/ | , ; & + =``, …) makes it ambiguous.
-_PROSE_CHARACTERS = frozenset(
-    ".!?()[]{}\"'`*#<>_:-\u2013\u2014\u201c\u201d\u2018\u2019\u00ab\u00bb"
-)
-#: Directly between two words, these join them: ``CLEAR-RESTRICTED``.
-_JOINERS = frozenset("-_:=\u2010\u2011")
-_MAX_GAP = 40
-_MAX_WORDS_BEFORE_MARKING = 6
-_MAX_WORDS_AFTER_MARKING = 12
+#: The only text with a mention that may be shared: the statement, alone.
+_MARK = r"tlp(?: ?: ?| |-)(?:white|clear|green)"
+_STATEMENT = re.compile(rf"\s*(?:{_MARK}|\[{_MARK}\]|\({_MARK}\))[.!]?\s*")
+_MARKING_WORD = re.compile(r"(?<![a-z])(?:white|clear|green|red|strict|amber(?:strict)?)(?![a-z])")
+#: A tighter marking standing alone, or glued to the label.
+_TIGHTER = re.compile(r"(?:(?<![a-z])|(?<=tlp))(?:(amber)[^a-z0-9]{0,3}strict|amber|red)(?![a-z])")
+#: How far around a mention a tighter marking belongs to it.
+_NEAR_BEFORE, _NEAR_AFTER = 12, 80
 
 #: Restrictiveness. Unspecified (``None``) outranks GREEN: it is never sent out.
 _UNSPECIFIED_RANK = 2 * TLP_RANK[Tlp.GREEN] + 1
@@ -202,243 +173,57 @@ def tightest(*markings: Tlp | None) -> Tlp | None:
     return max(markings, key=_restrictiveness)
 
 
-class _Scan:
-    """Markings found in one piece of text."""
+def _readings(value: str) -> set[str]:
+    """Normalized ``value``: with and without percent- and entity-decoding and markup.
 
-    def __init__(self) -> None:
-        self.found: set[Tlp] = set()
-        #: A label without exactly one known marking.
-        self.unknown = False
-        #: The same, but only where ``:`` or ``=`` follows the label.
-        self.unknown_assignment = False
-
-
-def _scan(text: str) -> _Scan:
-    """Find every TLP label in normalized ``text`` and what follows it."""
-    result = _Scan()
-    matches = list(_WORD_PATTERN.finditer(text))
-    words = [match.group() for match in matches]
-    count = len(words)
-
-    def gap(index: int) -> str:
-        """Text before word ``index``; a long one is cut, and then never matches."""
-        start, end = matches[index - 1].end(), matches[index].start()
-        return text[start : min(end, start + _MAX_GAP + 1)]
-
-    def label_end(index: int) -> int | None:
-        """Index after the label starting at ``index``, if one does."""
-        word = words[index]
-        if _LABEL_PATTERN.fullmatch(word) or word == "trafficlightprotocol":
-            return index + 1
-        following = words[index + 1 : index + 3]
-        if word == "traffic" and following == ["light", "protocol"]:
-            return index + 3
-        if word == "trafficlight" and following[:1] == ["protocol"]:
-            return index + 2
-        if (
-            word == "t"
-            and following == ["l", "p"]
-            and len(gap(index + 1)) == 1
-            and len(gap(index + 2)) == 1
-        ):
-            return index + 3
-        return None
-
-    def marking_at(index: int) -> tuple[Tlp, int] | None:
-        if index >= count or words[index] not in _MARKINGS:
-            return None
-        if words[index] == "amber" and index + 1 < count and words[index + 1] == "strict":
-            between = gap(index + 1)
-            if len(between) <= 3 and "\n" not in between:
-                return Tlp.AMBER_STRICT, index + 2
-        return _MARKINGS[words[index]], index + 1
-
-    def after_label(index: int) -> None:
-        """``index`` is the first word after a label."""
-        connected = True  # Only connectors so far (decides permissive markings).
-        separator = False
-        newline = False
-        inside = False
-        for _ in range(_MAX_WORDS_BEFORE_MARKING):
-            if index >= count:
-                return unknown()
-            between = gap(index)
-            if len(between) > _MAX_GAP:
-                return unknown()
-            version_dot = between == "." and words[index].isdigit()
-            inside = (inside or any(c in "([{" for c in between)) and not (
-                inside and any(c in _CLOSING for c in between)
-            )
-            for character in () if version_dot else between:
-                if character in _CONNECTORS:
-                    separator = True
-                elif character.isspace():
-                    newline = newline or character == "\n"
-                else:
-                    connected = False
-            found = marking_at(index)
-            if found is not None:
-                marking, index = found
-                result.found.add(marking)
-                ambiguous = marking in _PERMISSIVE and (
-                    not connected or (newline and not separator)
-                )
-                if also_marked(index, inside=inside) or ambiguous:
-                    unknown()
-                return None
-            next_label = label_end(index)
-            if next_label is not None:
-                index = next_label
-            elif _VERSION_PATTERN.fullmatch(words[index]) or words[index] in _FILLERS:
-                index += 1
-            else:
-                return unknown()
-        return unknown()
-
-    def also_marked(index: int, *, inside: bool = False) -> bool:
-        """Whether the marking before word ``index`` is not the only one stated.
-
-        A list separator or conjunction after it always makes it ambiguous, as
-        does a word that qualifies it. Prose does not: after a space, a spaced
-        dash, a bracket, a line or a sentence. Every known marking in the list
-        is collected, so a tighter one still counts. ``inside`` means that the
-        marking itself was opened by a bracket, whose closing ends nothing.
-        """
-        ambiguous = False
-        ended = False  # The line or sentence did.
-        enclosed = False  # The bracket around the whole statement closed.
-        joined = False  # A separator or conjunction came just before.
-        for _ in range(_MAX_WORDS_AFTER_MARKING):
-            start = matches[index - 1].end()
-            end = matches[index].start() if index < count else len(text)
-            between = text[start : min(end, start + _MAX_GAP + 1)]
-            prose = len(between) > _MAX_GAP
-            separated = False
-            for position, character in enumerate(between):
-                following = between[position + 1 : position + 2]
-                if character.isalnum():  # Another script: a word, so prose.
-                    prose = True
-                    break
-                if character == "\n" or (character in _SENTENCE_ENDS and following.isspace()):
-                    ended = ended or not (separated or joined)
-                elif character in _CLOSING:
-                    enclosed = enclosed or not inside
-                elif not character.isspace() and character not in _PROSE_CHARACTERS:
-                    separated = True
-            if index < count and label_end(index) is not None:
-                return ambiguous  # The next label speaks for itself.
-            if between and between[0] in _JOINERS and index < count:
-                separated = separated or not any(c.isspace() for c in between)
-            if separated and not ended and not enclosed:
-                ambiguous = joined = True
-            if index >= count or prose:
-                return ambiguous
-            found = marking_at(index)
-            if (found is not None or words[index] in _QUALIFIERS) and ended and not joined:
-                return ambiguous  # A new sentence: "TLP:CLEAR. Red Hat".
-            if found is not None:
-                marking, index = found
-                result.found.add(marking)
-                ambiguous, joined = True, False
-            elif words[index] in _CONJUNCTIONS:
-                ambiguous = ambiguous or not (ended or enclosed)
-                joined = True
-                index += 1
-            elif words[index] in _QUALIFIERS:
-                ambiguous, joined = True, False
-                index += 1
-            elif ambiguous and joined:
-                joined = False  # An unknown alternative; a known one may follow.
-                index += 1
-            else:
-                return ambiguous
-        return True  # Too long to judge.
-
-    def unknown() -> None:
-        result.unknown = True
-        tail = text[label_stop : label_stop + 8].lstrip()
-        if tail[:1] in (":", "="):
-            result.unknown_assignment = True
-
-    for index, word in enumerate(words):
-        if word.startswith("tlp") and word[3:] in _MARKINGS:
-            result.found.add(_MARKINGS[word[3:]])
-            if also_marked(index + 1):
-                result.unknown = True
-            continue
-        end = label_end(index)
-        if end is not None:
-            label_stop = matches[end - 1].end()
-            after_label(end)
-    for match in _GLUED_PATTERN.finditer(text):
-        result.found.add(_MARKINGS[match.group(1)])
-    return result
-
-
-def _markings_in(value: str) -> tuple[set[Tlp], bool]:
-    """Every marking in ``value``, and whether any label is not exactly one known marking.
-
-    The text is read several ways, because a tag may join words or separate
-    them. All readings can add a known marking. Only the first, what a reader
-    would see, and HTML comments decide that a bare label is unknown: links to
-    a TLP definition page live in attributes.
+    Decoding can also hide: in ``&LTLP`` it reads ``&LT`` and leaves ``<LP``.
     """
-    text = _unescape(unicodedata.normalize("NFKD", _unescape(value)))
-    text = text.translate(_LOOK_ALIKES).casefold().translate(_LOOK_ALIKES)
-    text = _without(
-        text,
-        (
-            character
-            for character in set(text)
-            if unicodedata.category(character)[0] == "M" or _is_hidden(character)
-        ),
-    )
-    body, comments = _split_comments(text)
-    attributes: list[str] = []
-
-    def visible(match: re.Match[str]) -> str:
-        name = match.group(1)
-        if name in _INLINE_TAGS or name in _BLOCK_TAGS:
-            attributes.append(match.group(2))
-            return "" if name in _INLINE_TAGS else "\n"
-        return match.group()
-
-    found: set[Tlp] = set()
-    unknown = False
-    for piece in (_TAG_PATTERN.sub(visible, body), *comments):
-        scan = _scan(piece)
-        found |= scan.found
-        unknown = unknown or scan.unknown
-    for piece in (text, _TAG_PATTERN.sub("", body)):
-        found |= _scan(piece).found
-    for piece in attributes:
-        scan = _scan(piece)
-        found |= scan.found
-        unknown = unknown or scan.unknown_assignment
-    return found, unknown
+    variants = {value, unquote(value)} if "%" in value else {value}
+    folded = {unicodedata.normalize("NFKD", variant) for variant in variants}
+    folded |= {_unescape(unicodedata.normalize("NFKD", _unescape(v))) for v in variants}
+    readings: set[str] = set()
+    for text in folded:
+        text = text.translate(_LOOK_ALIKES).casefold().translate(_LOOK_ALIKES)
+        text = _without(
+            text,
+            (c for c in set(text) if unicodedata.category(c)[0] == "M" or _is_hidden(c)),
+        )
+        readings |= {text, _without_markup(text)}
+    return readings
 
 
 def feed_item_marking(source: str | None, *texts: str | None) -> Tlp | None:
-    """Effective marking of a feed item: its feed's marking and any in its text.
+    """Effective marking of a feed item: its feed's marking and any in its texts.
 
-    The rule matches observables (``tlp.effective_tlp_expr``): the most
-    restrictive input wins, except that any Unspecified input below AMBER makes
-    the result Unspecified, which ``EXTERNAL_AI`` refuses. An invalid source
-    marking is Unspecified, and so is any TLP label that is not followed by
-    exactly one known marking. So text can only tighten a marking.
+    Without a TLP mention the texts change nothing. With one, the item keeps a
+    shareable marking only if every mentioning field *is* a permissive statement
+    such as ``TLP:CLEAR``, with nothing else in it, and no other field has a
+    marking word. Anything else is Unspecified, or a tighter marking found near
+    the mention. So texts can only tighten. Nothing is inferred from what stands
+    beside a statement: every grammar for that has been bypassed.
     """
     try:
         inputs: list[Tlp | None] = [parse_tlp(source)]
     except ValueError:
         inputs = [None]
+    stated = marking_word = False
     for text in texts:
-        if not text:
-            continue
-        for reading in {text, unquote(text)} if "%" in text else {text}:
-            found, unknown = _markings_in(reading)
-            inputs.extend(found)
-            if unknown:
+        readings = _readings(text) if text else set()
+        if any(map(_STATEMENT.fullmatch, readings)):
+            stated = True
+            inputs.append(Tlp.GREEN if any("green" in r for r in readings) else Tlp.CLEAR)
+            if all(map(_STATEMENT.fullmatch, readings)):  # Decoding or markup hid nothing.
+                continue
+        for reading in readings:
+            marking_word = marking_word or _MARKING_WORD.search(reading) is not None
+            for mention in _MENTION.finditer(reading):
                 inputs.append(None)
+                near = max(0, mention.start() - _NEAR_BEFORE), mention.end() + _NEAR_AFTER
+                for tighter in _TIGHTER.finditer(reading, *near):
+                    strict = Tlp.AMBER_STRICT if tighter.group(1) else None
+                    inputs.append(strict or _MARKINGS[tighter.group()])
+    if stated and marking_word:
+        inputs.append(None)
     return tightest(*inputs)
 
 
@@ -473,8 +258,7 @@ def answer_text(text: str | None) -> str:
     Readable means at least one letter or digit outside HTML tags and comments.
     """
     answer = strip_telemetry_footer(text or "")
-    body, _ = _split_comments(_unescape(answer))
-    readable = strip_invisible(_TAG_PATTERN.sub("", body))
+    readable = strip_invisible(_without_markup(_unescape(answer)))
     return answer if any(character.isalnum() for character in readable) else ""
 
 

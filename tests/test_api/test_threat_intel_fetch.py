@@ -200,6 +200,15 @@ async def test_refetch_may_tighten_but_never_loosen(
     assert (row.description, row.tlp) == (refetched, expected)
 
 
+@pytest.mark.parametrize("field", ["title", "description"])
+async def test_continued_marking_is_not_stored_clear(
+    client: AsyncClient, db_session: AsyncSession, data_dir: Path, monkeypatch, field
+) -> None:
+    stub_sources(monkeypatch, lambda: [{**RAW_ITEM, field: "TLP:CLEAR (PINK)/RED"}])
+    assert (await client.post(f"{BASE}/fetch")).status_code == 200
+    assert (await db_session.scalars(select(ThreatIntelItem))).one().tlp == "red"
+
+
 @pytest.mark.parametrize("markings", [("plain", "TLP:RED"), ("TLP:RED", "plain")])
 async def test_twins_in_one_fetch_take_the_tightest_marking(
     client: AsyncClient, db_session: AsyncSession, data_dir: Path, monkeypatch, markings

@@ -523,11 +523,23 @@ async def test_marked_research_never_reaches_the_writer(db_session, admin, text)
         await writer_for(db_session, admin, research)
 
 
-@pytest.mark.parametrize("text", ["TLP:CLEAR\nSummary", "TLP: GREEN", "tlp: clear."])
-async def test_research_may_repeat_a_permissive_marking(db_session, admin, text) -> None:
+@pytest.mark.parametrize("text", ["TLP:CLEAR\nSummary", "TLP:CLEAR (PINK)/RED", "TLP: GREEN. Ok"])
+async def test_research_that_mentions_a_marking_is_refused(db_session, admin, text) -> None:
     item = await add_item(db_session)
     research = await research_for(db_session, admin, item, text)
-    await writer_for(db_session, admin, research)
+    with pytest.raises(SharingForbiddenError):
+        await writer_for(db_session, admin, research)
+
+
+async def test_research_is_judged_together_with_the_item(db_session, admin) -> None:
+    item = await add_item(db_session, title="TLP:CLEAR", description="An overflow.")
+    for text, refused in (("Summary: fixed.", False), ("Summary: RED details.", True)):
+        research = await research_for(db_session, admin, item, text)
+        if refused:
+            with pytest.raises(SharingForbiddenError):
+                await writer_for(db_session, admin, research)
+        else:
+            await writer_for(db_session, admin, research)
 
 
 SAMPLES = sorted((Path(__file__).parent.parent / "research_samples").glob("*.txt"))

@@ -176,7 +176,7 @@ def _categories(raw: Mapping[str, Any]) -> list[str]:
         if isinstance(tag, dict):
             scheme, term, label = (storable(tag.get(key)) for key in ("scheme", "term", "label"))
             # <category domain="TLP">RED</category> splits the marking.
-            texts.extend((f"{scheme}: {term}", label))
+            texts.extend((f"{scheme}:{term}" if scheme else term, label))
     return texts
 
 

@@ -76,37 +76,44 @@ the writer (the whole text, before its cut). A marked or ambiguous answer is
 call stays accounted, and the writer's `ai.request` is recorded `failed`. The
 researcher skill tells the model not to write or discuss sharing markings.
 
-Before scanning, entities are decoded, HTML tags and comments removed,
-compatibility forms, look-alike letters and combining marks folded, and
-default-ignorable characters dropped. Percent-encoding is also tried decoded.
-**A label** is the word `TLP` (also `TLPs`, `TLPv2`, `T.L.P.`) or "traffic light
-protocol". A version or words such as "level" and "marking" may follow it.
-Anything other than exactly one known marking after a label counts as
-Unspecified: none, an unknown word, or several ("CLEAR/RED" counts as RED). AMBER
-and RED are accepted through any short gap; CLEAR and GREEN need punctuation such
-as `:` `-` `(` or a space on the same line. Tag attributes count when they hold a
-known marking or `TLP:`/`TLP=`, but not for a bare "tlp" (links to definitions).
+Each text is read as written and as rendered: with and without percent- and
+entity-decoding, with and without HTML tags and comments. In every reading
+compatibility forms, look-alike letters and combining marks are folded and
+default-ignorable characters dropped. Decoding can also hide text, so the
+undecoded reading always counts too.
 
-**After a CLEAR or GREEN marking**, anything that continues it makes it Unspecified
-(a tighter known marking in the list still wins):
+**A mention** is `TLP` (also `TLPs`, `TLPv2`, `T.L.P.`), "traffic light protocol", or
+`TLP` running into a marking, whatever it is glued to. A text without a mention
+changes nothing. With one, there is a single **allowlist**:
 
-- a conjunction (`and`, `or`, `to`, …) or any separator outside ordinary prose
-  punctuation (`/ | , ; & + =`, …), whatever follows, even another known marking;
-- a word glued on with `-`, `_`, `:` or `=` (`CLEAR-RESTRICTED`);
-- a known marking, or a word that qualifies it (`unknown`, `restricted`, `but`, …);
-- a continuation of more than 12 words.
+> The **whole field**, apart from surrounding white space, is `TLP` + (`:` with an
+> optional space on each side, one space, or `-`) + `CLEAR`, `WHITE` or `GREEN`;
+> optionally inside one matching `[...]` or `(...)`; optionally followed by one
+> `.` or `!`. Every reading that has a mention must be exactly that. And no other
+> scanned field may have a mention outside the allowlist, or a standalone
+> marking word (red, amber, strict, green, clear, white).
 
-It is complete, and what follows is prose, after a new line, the end of a
-sentence, the closing bracket around the whole statement ("(TLP:CLEAR), v2"), or
-a space, spaced dash, colon or bracket before an ordinary word ("TLP:CLEAR -
-Advisory"). A new `TLP` label is judged by itself. So "TLP:CLEAR. Update now" is
-CLEAR, but "TLP:CLEAR and patch your systems" and "TLP:CLEAR, published Monday"
-are refused: no word list can tell "and patch" from "and embargoed".
+Anything else with a mention is Unspecified, and an AMBER or RED standing within
+12 characters before or 80 after the mention counts as that marking. Nothing is
+inferred from text beside a statement, in the same line or another: whatever
+follows could be another marking ("PINK"), so a statement with company is refused.
+There is no continuation grammar. Three had been bypassed. A property test
+generates statements beside arbitrary text (`FEED_TEXT_SEEDS` sets the number).
 
-This refuses some harmless items: text that mentions TLP without stating one
-marking, including "for more on the Traffic Light Protocol, see cisa.gov/tlp".
-Not recognised: other languages' names for TLP, a marking only in an image, and
-"TLP" inside another word without a restrictive `:` marking.
+This refuses much harmless text: "[TLP:CLEAR] Advisory", "TLP:CLEAR. Update now",
+"**TLP:CLEAR**", `<p>TLP:CLEAR</p>`, a `TLP:CLEAR` line above an advisory, a link to
+`/tlp/`, "for more on the Traffic Light Protocol, see cisa.gov/tlp", PCIe "TLP", and
+"Red Hat" in an item that also has a `TLP:CLEAR` category. In practice an item that
+discusses its own marking is not sendable.
+
+**Residual limits.** A restriction that never mentions TLP ("RED only", "members
+only", "confidential") is not read: the feed's own marking governs. So is a mention
+no pattern recognises: other languages, images, misspellings ("TPL:RED"), letters
+separated by more than one character, look-alikes not in the table. An unknown
+marking word in *another* field than the statement ("TLP:CLEAR" as a category,
+"PINK" as the title) is ordinary text. "Near" is a fixed window, so a distant RED
+is Unspecified rather than RED; it is refused, but not hidden from API keys. Near a
+mention an unrelated "Red" (Red Hat) is taken as RED.
 
 **At send time** the marking is the tightest of the stored one, the text's, and
 the one the configuration gives the source now, so tightening a feed's `"tlp"`
