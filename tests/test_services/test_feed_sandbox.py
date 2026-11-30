@@ -620,6 +620,9 @@ def test_no_orphan_when_the_process_ends(ending: str) -> None:
         return stat.rpartition(")")[2].split()[0] == "Z"  # Reaping it is init's job.
 
     wait_until(gone)
+    if os.getpid() == 1:  # In a container without an init, that job is ours.
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
 
 
 @pytest.mark.parametrize(
