@@ -144,6 +144,13 @@ These are the rules that satisfy "never falsely report an event was recorded".
    (strict) before calling the provider, then `succeeded` or `failed`
    (`strict=False`) with `{"operation", "provider", "model", "error_code"}`.
    Never store the prompt, response text, or provider error body.
+   A request refused before `initiated` was attempted (policy, approval, or a
+   pre-dispatch timeout whose hook never ran) is a failed attempt under rule 2:
+   one `failed` event with the code and status, and no `initiated` is invented.
+   Once `initiated` was attempted, its outcome is the linked terminal event; if
+   the `initiated` write itself failed, there is no `ai.request` event to end.
+   Failure records wait at most 5 seconds for a hung audit log, then finish in
+   the background: they never hold or change the response.
 6. **System jobs** write one aggregated event per run in their own session:
    - observable retention: `retention.observables_cleanup`, summary
      `{"deleted": n, "retention_days": d}`, outcome `succeeded`/`failed`;

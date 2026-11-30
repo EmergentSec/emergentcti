@@ -641,6 +641,22 @@ def _keep[T](coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
     return task
 
 
+#: How long a response waits for the record of its own failure.
+FAILURE_WRITE_WAIT_SECONDS = 5.0
+
+
+async def write_failure(event: Coroutine[Any, Any, Any]) -> None:
+    """Wait briefly for ``record_independent(..., strict=False)``.
+
+    A hung audit log must not hold a response that already failed. The write
+    then goes on by itself; if it fails, that is logged as usual.
+    """
+    task = _keep(event)
+    done, _ = await asyncio.wait({task}, timeout=FAILURE_WRITE_WAIT_SECONDS)
+    for finished in done:
+        finished.result()
+
+
 class AiRequestAudit:
     """``ai.request`` events for one outbound provider call.
 
@@ -706,29 +722,38 @@ class AiRequestAudit:
             {**self.meta, "error_code": error_code},
         )
 
-    async def finish_unexpected(self) -> None:
+    async def finish_unexpected(self, error_code: str = "internal_error") -> None:
         """For a path that is already raising: never masks that exception.
 
         If ``initiated`` is still being written, it is not waited for (the write
         may be stuck): the terminal event follows on its own once it commits.
         """
         if self._initiated is not None and not self._initiated.done():
-            _keep(self._finish(self._initiated, "internal_error"))
+            _keep(self._finish(self._initiated, error_code))
             return
         with suppress(asyncio.CancelledError):
-            await self.finish("internal_error")
+            await self.finish(error_code)
+
+    async def not_sent(self, db: AsyncSession, status_code: int, error_code: str) -> None:
+        """Refused after ``begin`` was handed over, whether or not it was called."""
+        if self._initiated is None:
+            await self.not_attempted(db, status_code, error_code)
+        else:
+            await self.finish_unexpected(error_code)
 
     async def not_attempted(self, db: AsyncSession, status_code: int, error_code: str) -> None:
         """Refused before contacting the provider (e.g. not configured)."""
         await db.rollback()
-        await record_independent(
-            actor=self.actor,
-            action="ai.request",
-            resource_type="ai_provider",
-            resource_id=self.provider,
-            outcome=AuditOutcome.FAILED,
-            summary={**self.meta, "error_code": error_code, "status": status_code},
-            strict=False,
+        await write_failure(
+            record_independent(
+                actor=self.actor,
+                action="ai.request",
+                resource_type="ai_provider",
+                resource_id=self.provider,
+                outcome=AuditOutcome.FAILED,
+                summary={**self.meta, "error_code": error_code, "status": status_code},
+                strict=False,
+            )
         )
 
 

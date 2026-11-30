@@ -162,6 +162,10 @@ class GatewayRejectionError(Exception):
         self.error = make_ai_error(category)
 
 
+#: Audit code of :class:`PreDispatchTimeoutError`.
+PRE_DISPATCH_TIMEOUT = "pre_dispatch_timeout"
+
+
 class PreDispatchTimeoutError(HTTPException):
     """Admitted, but not ready to send in time (or the reservation was lost).
 

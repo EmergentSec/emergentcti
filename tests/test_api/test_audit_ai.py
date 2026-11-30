@@ -413,3 +413,33 @@ async def test_cancelled_inference_test_leaves_a_terminal_event(
     assert adapter.inference_test.await_count == (0 if stage == "initiated" else 1)
     found = await events(db_session, "ai.request")
     assert sorted(e.outcome for e in found) == ["failed", "initiated"]
+
+
+@pytest.mark.parametrize("never_ran", [True, False])
+async def test_inference_test_pre_dispatch_timeout_is_recorded_once(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    adapter: MagicMock,
+    priced_gpt_test: None,
+    monkeypatch: pytest.MonkeyPatch,
+    never_ran: bool,
+) -> None:
+    await configure(client)
+    if never_ran:
+        monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0)
+    else:
+
+        async def lost(*_args: object) -> bool:
+            return False
+
+        monkeypatch.setattr(gateway, "_still_reserved", lost)
+    response = await client.post(
+        f"{BASE}/providers/openai/inference-test", json={"model": "gpt-test", "confirm": True}
+    )
+    assert response.status_code == 503
+    adapter.inference_test.assert_not_awaited()
+    found = [
+        (e.outcome, e.summary.get("error_code")) for e in await events(db_session, "ai.request")
+    ]
+    failed = ("failed", "pre_dispatch_timeout")
+    assert found == ([failed] if never_ran else [("initiated", None), failed])

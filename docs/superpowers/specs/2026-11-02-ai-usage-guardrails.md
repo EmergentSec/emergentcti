@@ -97,7 +97,7 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    uses, is checked last). Otherwise nothing is sent, the reservation is released and the caller
    gets HTTP 503 `{detail}` (`PreDispatchTimeoutError`). So nothing is sent after an unconfirmed
    audit write or on a stale reservation. An interrupted audit write may still commit later; its
-   terminal event (`failed` / `internal_error`) is then written when it does. The caller waits at
+   terminal event (`failed` / `pre_dispatch_timeout`) is then written when it does. The caller waits at
    most 5 seconds for the release. If the database is what is stuck, the release continues in the
    background; failing that, the never-dispatched reservation goes stale and counts as spend.
    Cancellation in this phase also releases and sends nothing.

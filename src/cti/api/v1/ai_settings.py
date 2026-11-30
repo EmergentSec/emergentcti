@@ -252,6 +252,9 @@ async def inference_test(
     except ai_settings_service.AiSettingsServiceError as exc:
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
         return _error_response(exc)
+    except gateway.PreDispatchTimeoutError as exc:
+        await request.not_sent(db, exc.status_code, gateway.PRE_DISPATCH_TIMEOUT)
+        raise
     except BaseException:  # Cancellation too: ``initiated`` needs its terminal event.
         await request.finish_unexpected()
         raise

@@ -455,6 +455,9 @@ async def _dispatch(
     except gateway.GatewayRejectionError as exc:
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
         raise
+    except gateway.PreDispatchTimeoutError as exc:
+        await request.not_sent(db, exc.status_code, gateway.PRE_DISPATCH_TIMEOUT)
+        raise
     except BaseException:
         await request.finish_unexpected()
         raise

@@ -55,14 +55,16 @@ async def _record_failure(
 ) -> None:
     """Record a failed attempt: a short reason code, never an error message."""
     await db.rollback()
-    await audit.record_independent(
-        actor=actor,
-        action=action,
-        resource_type="threat_intel",
-        resource_id=resource_id,
-        outcome=audit.AuditOutcome.FAILED,
-        summary={"reason": reason, "status": status},
-        strict=False,
+    await audit.write_failure(
+        audit.record_independent(
+            actor=actor,
+            action=action,
+            resource_type="threat_intel",
+            resource_id=resource_id,
+            outcome=audit.AuditOutcome.FAILED,
+            summary={"reason": reason, "status": status},
+            strict=False,
+        )
     )
 
 
@@ -205,7 +207,11 @@ async def generate_report(
     except pipeline.ThreatIntelError as exc:
         await failed(exc.status_code, exc.reason)
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    except HTTPException:  # The audit log is down: 503, and nothing to record it with.
+    except gateway.PreDispatchTimeoutError as exc:
+        await failed(exc.status_code, gateway.PRE_DISPATCH_TIMEOUT)
+        raise
+    except HTTPException as exc:  # The ``initiated`` write failed: 503. Try once to record that.
+        await failed(exc.status_code, "audit_unavailable")
         raise
     except Exception as exc:
         raise await _unexpected(db, actor, _GENERATE, str(data.item_id), exc) from None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +16,7 @@ from sqlalchemy import select, update
 from cti.core.dependencies import get_current_auth
 from cti.core.security import encrypt_config
 from cti.models.ai import AiProvider, AiProviderConfig, AiSettingsRecord
-from cti.models.ai_usage import AiModelPricing, AiUsageRecord
+from cti.models.ai_usage import AiModelPricing, AiUsagePolicy, AiUsageRecord
 from cti.models.audit import AuditEvent
 from cti.models.report import Report, ReportOrigin
 from cti.models.threat_intel import ThreatIntelItem
@@ -624,7 +625,7 @@ async def test_stuck_audit_write_is_503_and_ends_with_a_terminal_event(
     assert adapter.calls == []
     assert [(e.outcome, e.summary.get("error_code")) for e in await ai_events(db_session)] == [
         ("initiated", None),
-        ("failed", "internal_error"),
+        ("failed", "pre_dispatch_timeout"),
     ]
 
 
@@ -668,3 +669,207 @@ async def test_cancellation_during_reconciliation_saves_no_report(
         ("failed", "internal_error"),
     ]
     assert await rows(db_session, Report) == []
+
+
+# ── Every refusal by the gateway leaves exactly one terminal event ──────────
+
+
+async def generate_events(db: AsyncSession) -> list[tuple[str, Any]]:
+    found = [e for e in await rows(db, AuditEvent) if e.action == "threat_intel.generate_report"]
+    return [(e.outcome, e.summary) for e in found]
+
+
+async def settle_audit() -> None:
+    while audit._pending_writes or gateway._pending:
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+@pytest.mark.parametrize("cause", ["hook_never_ran", "hook_stuck", "reservation_lost"])
+async def test_pre_dispatch_timeout_is_recorded_once(
+    admin, db_session, configured, item, adapter, monkeypatch, stage, cause
+) -> None:
+    original = audit.record_independent
+    go = asyncio.Event()
+
+    def at_stage(kwargs: dict[str, Any]) -> bool:
+        return (
+            kwargs["outcome"] == audit.AuditOutcome.INITIATED
+            and (kwargs["summary"] or {}).get("operation") == stage
+        )
+
+    async def record(**kwargs: Any) -> Any:
+        if at_stage(kwargs) and cause == "hook_stuck":
+            await go.wait()
+        result = await original(**kwargs)
+        if at_stage(kwargs) and cause == "reservation_lost":
+            monkeypatch.setattr(gateway, "_still_reserved", lost)
+        return result
+
+    async def lost(*_args: object) -> bool:
+        return False
+
+    async def no_time() -> None:
+        monkeypatch.setattr(
+            gateway, "PRE_DISPATCH_SECONDS", 0 if cause == "hook_never_ran" else 0.3
+        )
+
+    monkeypatch.setattr(audit, "record_independent", record)
+    if stage == "report_write":
+        adapter.after_research = no_time
+    else:
+        await no_time()
+
+    response = await asyncio.wait_for(admin.post(URL, json=body(item)), 30)
+    go.set()
+    await settle_audit()
+
+    assert response.status_code == 503
+    assert set(response.json()) == {"detail"}
+    earlier = ["gpt-research"] if stage == "report_write" else []
+    assert adapter.models == earlier
+    assert await rows(db_session, Report) == []
+    assert await generate_events(db_session) == [
+        ("failed", {"reason": "pre_dispatch_timeout", "status": 503})
+    ]
+    recorded = [
+        (e.outcome, e.summary.get("error_code"))
+        for e in await ai_events(db_session)
+        if e.summary["operation"] == stage
+    ]
+    failed = ("failed", "pre_dispatch_timeout")
+    # A hook that never ran initiated nothing: recorded like any other refusal.
+    assert recorded == ([failed] if cause == "hook_never_ran" else [("initiated", None), failed])
+
+
+async def unpriced(db: AsyncSession) -> None:
+    await db.execute(AiModelPricing.__table__.delete())
+
+
+async def not_configured(db: AsyncSession) -> None:
+    await db.execute(AiProviderConfig.__table__.delete())
+
+
+def policy(record: str | None = None, **values: Any) -> Any:
+    """A usage policy, and possibly one request that already counts against it."""
+
+    async def apply(db: AsyncSession) -> None:
+        db.add(AiUsagePolicy(**{**POLICY, **values}))
+        if record is not None:
+            db.add(
+                AiUsageRecord(
+                    action="inference_test",
+                    provider="openai",
+                    model="gpt-test",
+                    status=record,
+                    billable="unknown",
+                    started_at=datetime.now(UTC),
+                    usage_source="unknown",
+                    cost_source="unknown",
+                )
+            )
+
+    return apply
+
+
+POLICY: dict[str, Any] = {
+    "id": 1,
+    "monthly_budget_usd": None,
+    "max_output_tokens": 1024,
+    "max_concurrent_requests": 2,
+    "max_requests_per_minute": 10,
+    "unpriced_model_policy": "block",
+}
+
+
+@pytest.mark.parametrize(
+    ("refusal", "status", "category"),
+    [
+        (unpriced, 409, "model_blocked_unpriced"),
+        (not_configured, 409, "not_configured"),
+        (policy(monthly_budget_usd=Decimal("0.000001")), 402, "budget_exceeded"),
+        (policy("reserved", max_concurrent_requests=1), 429, "concurrency_limit"),
+        (policy("succeeded", max_requests_per_minute=1), 429, "local_rate_limited"),
+    ],
+)
+async def test_each_gateway_refusal_is_recorded_once(
+    admin, db_session, configured, item, adapter, refusal, status, category
+) -> None:
+    await refusal(db_session)
+    await db_session.commit()
+    response = await admin.post(URL, json=body(item))
+    assert (response.status_code, response.json()["category"]) == (status, category)
+    assert adapter.calls == []
+    assert await generate_events(db_session) == [("failed", {"reason": category, "status": status})]
+    assert [(e.outcome, e.summary["error_code"]) for e in await ai_events(db_session)] == [
+        ("failed", category)
+    ]
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+async def test_failed_initiated_write_is_still_a_recorded_attempt(
+    admin, db_session, configured, item, adapter, monkeypatch, stage
+) -> None:
+    """The initiated write failed but the next one works: 503, and one event says so."""
+    break_initiated_audit(monkeypatch, stage)
+    response = await admin.post(URL, json=body(item))
+    assert response.json() == {"detail": "Audit log unavailable"}
+    assert await generate_events(db_session) == [
+        ("failed", {"reason": "audit_unavailable", "status": 503})
+    ]
+    recorded = [e for e in await ai_events(db_session) if e.summary["operation"] == stage]
+    assert recorded == []  # its initiated event does not exist, so there is nothing to end
+
+
+@pytest.mark.parametrize("cause", ["audit_down", "pre_dispatch_timeout"])
+async def test_audit_log_down_is_logged_and_changes_nothing(
+    admin, db_session, configured, item, adapter, monkeypatch, caplog, cause
+) -> None:
+    class Broken:
+        def add(self, _event: object) -> None: ...
+
+        async def commit(self) -> None:
+            raise RuntimeError("audit table unavailable")
+
+        async def __aenter__(self) -> Broken:
+            return self
+
+        async def __aexit__(self, *_: object) -> None: ...
+
+    monkeypatch.setattr(audit, "_session_factory", Broken)
+    if cause == "pre_dispatch_timeout":
+        monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 503
+    assert adapter.calls == []
+    assert await rows(db_session, AuditEvent) == []
+    assert await rows(db_session, AiUsageRecord) == []
+    lost = [m for m in caplog.messages if "Audit write failed" in m]
+    assert any("threat_intel.generate_report" in m for m in lost)  # lost, but not silently
+
+
+async def test_hung_audit_log_does_not_hold_the_response(
+    admin, db_session, configured, item, adapter, monkeypatch
+) -> None:
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.2)
+    monkeypatch.setattr(audit, "FAILURE_WRITE_WAIT_SECONDS", 0.2)
+    go, original = asyncio.Event(), audit.record_independent
+
+    one_at_a_time = asyncio.Lock()  # The test session is a single connection.
+
+    async def hung(**kwargs: Any) -> Any:
+        await go.wait()
+        async with one_at_a_time:
+            return await original(**kwargs)
+
+    monkeypatch.setattr(audit, "record_independent", hung)
+    response = await asyncio.wait_for(admin.post(URL, json=body(item)), 10)
+    assert response.status_code == 503
+    assert await rows(db_session, AuditEvent) == []
+    go.set()
+    await settle_audit()
+    assert await generate_events(db_session) == [
+        ("failed", {"reason": "pre_dispatch_timeout", "status": 503})
+    ]
+    assert [e.outcome for e in await ai_events(db_session)] == ["initiated", "failed"]
+    assert adapter.calls == []

@@ -218,6 +218,25 @@ severity|null, cvss_score|null, published|null, tlp|null, fetched_at}`.
 `generate-report` errors are `{detail}` or, where a category is named,
 `{category, message}`:
 
+Each failed attempt also records exactly one `threat_intel.generate_report`
+`failed` event with a reason code and status:
+
+| Refusal | Status | `generate_report` reason | `ai.request` of that stage |
+|---|---|---|---|
+| TLP, approval | 403 | category | one `failed` |
+| unknown item | 404 | `not_found` | one `failed` |
+| role not configured | 409 | `not_configured` | none (no provider chosen) |
+| provider not configured, unpriced | 409 | category | one `failed` |
+| budget | 402 | `budget_exceeded` | one `failed` |
+| concurrency, rate | 429 | category | one `failed` |
+| pre-dispatch timeout, audit hook never ran | 503 | `pre_dispatch_timeout` | one `failed` |
+| pre-dispatch timeout, hook ran (or still runs) | 503 | `pre_dispatch_timeout` | `initiated`, then `failed` |
+| `initiated` could not be written | 503 | `audit_unavailable` (tried once; logged if that fails too) | none |
+| provider error, empty, truncated | 502 | code | `initiated`, then `failed` |
+| anything unforeseen | 500 | `internal_error` | `initiated` (if written), then `failed` |
+
+A cancelled request has no `generate_report` event; its `ai.request` still ends.
+
 | Status | Body |
 |---|---|
 | 401 | `{detail}`: not signed in |
