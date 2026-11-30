@@ -646,15 +646,19 @@ FAILURE_WRITE_WAIT_SECONDS = 5.0
 
 
 async def write_failure(event: Coroutine[Any, Any, Any]) -> None:
-    """Wait briefly for ``record_independent(..., strict=False)``.
+    """Wait briefly for the (non-strict) record of a failure.
 
-    A hung audit log must not hold a response that already failed. The write
-    then goes on by itself; if it fails, that is logged as usual.
+    A hung audit log must not hold a response that already failed, and no error
+    here may replace the one being reported. The write goes on by itself.
     """
     task = _keep(event)
-    done, _ = await asyncio.wait({task}, timeout=FAILURE_WRITE_WAIT_SECONDS)
-    for finished in done:
-        finished.result()
+    task.add_done_callback(_log_lost_write)
+    await asyncio.wait({task}, timeout=FAILURE_WRITE_WAIT_SECONDS)
+
+
+def _log_lost_write(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        logger.error("Audit write failed: %s", type(exc).__name__)
 
 
 class AiRequestAudit:
@@ -706,11 +710,15 @@ class AiRequestAudit:
         """Write the terminal event, even if the caller is cancelled meanwhile.
 
         A task, as in the gateway: an anyio shield stops neither a native
-        ``task.cancel()`` nor a second one.
+        ``task.cancel()`` nor a second one. A failure is waited for only briefly.
         """
         if self._initiated is None:  # The provider was not contacted.
             return
-        await asyncio.shield(_keep(self._finish(self._initiated, error_code)))
+        event = self._finish(self._initiated, error_code)
+        if error_code is None:
+            await asyncio.shield(_keep(event))
+        else:
+            await write_failure(event)
 
     async def _finish(self, initiated: asyncio.Task[Disclosure], error_code: str | None) -> None:
         try:

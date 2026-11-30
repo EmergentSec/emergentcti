@@ -224,3 +224,56 @@ async def test_late_initiated_write_gets_its_terminal_event(
     log.release["initiated"].set()
     await settle()
     assert log.events == ([("initiated", None), ("failed", "internal_error")] if written else [])
+
+
+@pytest.mark.parametrize("times", [1, 3])
+async def test_cancel_while_a_failure_event_hangs(log: Log, monkeypatch, times: int) -> None:
+    async def provider(begin: Any) -> None:
+        await begin()
+        raise RuntimeError("boom")
+
+    log.hold = {"terminal"}
+    task = asyncio.create_task(dispatch(monkeypatch, provider))
+    await reached(log.entered["terminal"], task)
+    for _ in range(times):
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(RuntimeError, match="boom"):  # not masked by the bookkeeping
+        await task
+    log.release["terminal"].set()
+    await settle()
+    assert log.events == [("initiated", None), ("failed", "internal_error")]
+
+
+async def test_a_failing_failure_event_does_not_mask_the_error(log: Log, monkeypatch) -> None:
+    original = log.record
+
+    async def record(**kwargs: Any) -> Any:
+        if kwargs["outcome"].value != "initiated":
+            raise ValueError("bad event")
+        return await original(**kwargs)
+
+    async def provider(begin: Any) -> None:
+        await begin()
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(audit, "record_independent", record)
+    with pytest.raises(RuntimeError, match="boom"):
+        await dispatch(monkeypatch, provider)
+
+
+async def test_success_waits_for_its_event(log: Log, monkeypatch) -> None:
+    """Only failures stop waiting: an answer is used once its success is recorded."""
+    monkeypatch.setattr(audit, "FAILURE_WRITE_WAIT_SECONDS", 0.01)
+
+    async def provider(begin: Any) -> None:
+        await begin()
+
+    log.hold = {"terminal"}
+    task = asyncio.create_task(dispatch(monkeypatch, provider))
+    await reached(log.entered["terminal"], task)
+    await asyncio.wait({task}, timeout=0.2)
+    assert not task.done()
+    log.release["terminal"].set()
+    assert (await task).ok
+    assert log.events == [("initiated", None), ("succeeded", None)]

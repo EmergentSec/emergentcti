@@ -443,3 +443,50 @@ async def test_inference_test_pre_dispatch_timeout_is_recorded_once(
     ]
     failed = ("failed", "pre_dispatch_timeout")
     assert found == ([failed] if never_ran else [("initiated", None), failed])
+
+
+@pytest.mark.parametrize("cause", ["reservation_lost", "provider_error"])
+async def test_inference_test_is_not_held_by_a_hung_terminal_write(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    adapter: MagicMock,
+    priced_gpt_test: None,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+) -> None:
+    await configure(client)
+    monkeypatch.setattr(audit, "FAILURE_WRITE_WAIT_SECONDS", 0.2)
+    go, original = asyncio.Event(), audit.record_independent
+
+    async def record(**kwargs: Any) -> Any:
+        if kwargs["outcome"] == audit.AuditOutcome.FAILED:
+            await go.wait()
+        return await original(**kwargs)
+
+    async def lost(*_args: object) -> bool:
+        return False
+
+    monkeypatch.setattr(audit, "record_independent", record)
+    if cause == "reservation_lost":
+        monkeypatch.setattr(gateway, "_still_reserved", lost)
+    else:
+        adapter.inference_test = AsyncMock(side_effect=provider_error(AiErrorCategory.RATE_LIMITED))
+    request = asyncio.ensure_future(
+        client.post(
+            f"{BASE}/providers/openai/inference-test", json={"model": "gpt-test", "confirm": True}
+        )
+    )
+    # Not wait_for: cancelling would end the hang and hide it.
+    await asyncio.wait({request}, timeout=10)
+    held = not request.done()
+    if held:
+        go.set()
+    response = await request
+    assert not held
+    assert response.status_code == (503 if cause == "reservation_lost" else 200)
+    assert [e.outcome for e in await events(db_session, "ai.request")] == ["initiated"]
+    go.set()
+    while audit._pending_writes or gateway._pending:
+        await asyncio.sleep(0.01)
+    found = [e.outcome for e in await events(db_session, "ai.request")]
+    assert found == ["initiated", "failed"]

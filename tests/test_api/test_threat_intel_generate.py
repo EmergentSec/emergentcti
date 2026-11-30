@@ -863,7 +863,13 @@ async def test_hung_audit_log_does_not_hold_the_response(
             return await original(**kwargs)
 
     monkeypatch.setattr(audit, "record_independent", hung)
-    response = await asyncio.wait_for(admin.post(URL, json=body(item)), 10)
+    request = asyncio.ensure_future(admin.post(URL, json=body(item)))
+    await asyncio.wait({request}, timeout=10)
+    held = not request.done()
+    if held:
+        go.set()
+    response = await request
+    assert not held
     assert response.status_code == 503
     assert await rows(db_session, AuditEvent) == []
     go.set()
@@ -873,3 +879,75 @@ async def test_hung_audit_log_does_not_hold_the_response(
     ]
     assert [e.outcome for e in await ai_events(db_session)] == ["initiated", "failed"]
     assert adapter.calls == []
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+@pytest.mark.parametrize(
+    ("cause", "status", "code"),
+    [
+        ("timeout_after_initiated", 503, "pre_dispatch_timeout"),
+        ("reservation_lost", 503, "pre_dispatch_timeout"),
+        ("provider_error", 502, "rate_limited"),
+        ("empty_output", 502, "empty_output"),
+        ("unexpected", 500, "internal_error"),
+    ],
+)
+async def test_hung_terminal_write_does_not_hold_the_response(
+    admin, db_session, configured, item, adapter, monkeypatch, stage, cause, status, code
+) -> None:
+    """``initiated`` is committed; the failure's own event hangs, then is released."""
+    monkeypatch.setattr(audit, "FAILURE_WRITE_WAIT_SECONDS", 0.2)
+    go, original = asyncio.Event(), audit.record_independent
+
+    async def record(**kwargs: Any) -> Any:
+        if kwargs["action"] == "ai.request" and kwargs["outcome"] == audit.AuditOutcome.FAILED:
+            await go.wait()
+        return await original(**kwargs)
+
+    async def not_held(*_args: object) -> bool:
+        if cause == "timeout_after_initiated":
+            await asyncio.Event().wait()
+        return False
+
+    async def break_stage() -> None:
+        if cause == "timeout_after_initiated":
+            monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.5)
+        if cause in ("timeout_after_initiated", "reservation_lost"):
+            monkeypatch.setattr(gateway, "_still_reserved", not_held)
+
+    monkeypatch.setattr(audit, "record_independent", record)
+    if stage == "report_write":
+        adapter.after_research = break_stage
+    else:
+        await break_stage()
+    model = "gpt-writer" if stage == "report_write" else "gpt-research"
+    if cause == "provider_error":
+        adapter.replies[model] = AiAdapterError(make_ai_error(AiErrorCategory.RATE_LIMITED))
+    elif cause == "empty_output":
+        adapter.replies[model] = " "
+    elif cause == "unexpected":
+        adapter.replies[model] = RuntimeError("boom")
+
+    request = asyncio.ensure_future(admin.post(URL, json=body(item)))
+    # Not wait_for: cancelling would end the hang and hide it.
+    await asyncio.wait({request}, timeout=10)
+    held = not request.done()
+    if held:
+        go.set()
+    response = await request
+    assert not held
+    assert response.status_code == status
+
+    async def outcomes() -> list[tuple[str, Any]]:
+        return [
+            (e.outcome, e.summary.get("error_code"))
+            for e in await ai_events(db_session)
+            if e.summary["operation"] == stage
+        ]
+
+    assert await outcomes() == [("initiated", None)]
+    go.set()
+    await settle_audit()
+    assert await outcomes() == [("initiated", None), ("failed", code)]
+    assert len(await generate_events(db_session)) == 1
+    assert await rows(db_session, Report) == []

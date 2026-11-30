@@ -233,7 +233,8 @@ Each failed attempt also records exactly one `threat_intel.generate_report`
 | pre-dispatch timeout, hook ran (or still runs) | 503 | `pre_dispatch_timeout` | `initiated`, then `failed` |
 | `initiated` could not be written | 503 | `audit_unavailable` (tried once; logged if that fails too) | none |
 | provider error, empty, truncated | 502 | code | `initiated`, then `failed` |
-| anything unforeseen | 500 | `internal_error` | `initiated` (if written), then `failed` |
+| anything unforeseen before or during a provider call | 500 | `internal_error` | `initiated` (if written), then `failed` |
+| anything unforeseen after the writer answered (its Report cannot be saved or returned) | 500, or 502 `invalid_report` | `internal_error` or `invalid_report` | `initiated`, then `succeeded`: the call did succeed and was billed |
 
 A cancelled request has no `generate_report` event; its `ai.request` still ends.
 
