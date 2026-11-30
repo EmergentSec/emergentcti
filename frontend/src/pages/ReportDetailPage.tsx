@@ -34,7 +34,12 @@ import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { Dialog } from '@/components/ui/Dialog'
 import { Input } from '@/components/ui/Input'
-import { ReportContent, formatProvenance, isSafeHttpUrl } from '@/components/reports/ReportContent'
+import {
+  ReportContent,
+  ReportSummary,
+  formatProvenance,
+  isSafeHttpUrl,
+} from '@/components/reports/ReportContent'
 import { ReportForm } from '@/components/reports/ReportForm'
 import { TlpBadge } from '@/components/common/TlpBadge'
 import { TagChips } from '@/components/common/TagChips'
@@ -254,7 +259,7 @@ export default function ReportDetailPage() {
               </div>
               <h2 className="text-xl font-semibold leading-tight">{report.title}</h2>
               {report.summary && (
-                <p className="mt-2 text-sm text-muted-foreground">{report.summary}</p>
+                <ReportSummary summary={report.summary} markdown={report.is_ai_generated} />
               )}
               <div className="mt-3">
                 <TagChips tags={report.tags ?? []} emptyLabel="No tags" />
