@@ -146,13 +146,14 @@ _MARKINGS: Mapping[str, Tlp] = {
     "red": Tlp.RED,
 }
 #: Any TLP mention: ``tlp`` starting a word (whatever follows it), ending one or
-#: running into a marking; spelled out; or spaced.
+#: running into a marking; spelled out; or its letters alone, up to three
+#: characters apart (but not the end of "isn't L.P.").
 _MENTION = re.compile(
     r"(?<![a-z])tlp"
     r"|tlps?(?:v?\d{1,2})?(?![a-z0-9])"
     r"|tlp[sv]?[^a-z]{0,12}(?:white|clear|green|amber|red)"
     r"|traffic[^a-z0-9]{0,4}light[^a-z0-9]{0,4}protocol"
-    r"|(?<![a-z0-9])t[^a-z0-9]l[^a-z0-9]p(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?<![a-z]['\u2019])t[^a-z0-9]{1,3}l[^a-z0-9]{1,3}p(?![a-z0-9])"
 )
 #: The only text with a mention that may be shared: the statement, alone.
 _MARK = r"tlp(?: ?: ?| |-)(?:white|clear|green)"

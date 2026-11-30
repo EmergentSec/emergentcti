@@ -95,7 +95,9 @@ folded and default-ignorable characters dropped.
 
 **A mention** is a word that starts with `TLP`, whatever follows (so `TLPPINK`,
 `TLP2` and also `tlpd`); a word that ends with it; `TLP` running into a marking;
-"traffic light protocol"; or `T.L.P.` A text without a mention changes nothing. With
+"traffic light protocol"; or the letters standing alone with one to three other
+characters between them (`T.L.P.`, `T. L. P.`, `T  L  P`), which also refuses a
+person's initials in that form. A text without a mention changes nothing. With
 one, there is a single **allowlist**:
 
 > The **whole field**, apart from surrounding white space, is `TLP` + (`:` with an
@@ -122,7 +124,7 @@ discusses its own marking is not sendable.
 
 - a restriction that never mentions TLP ("RED only", "members only", "confidential");
 - other languages, images, misspellings (`TPL:RED`), look-alikes not in the table;
-- letters separated by more than one character (`T  L  P`);
+- letters separated by more than three characters, or by other letters;
 - a label glued to letters on **both** sides with no known marking (`fooTLPPINK`, and
   `&lTLPPINK`, where a partial entity supplies the letters);
 - an unknown marking word in *another* field than the statement ("TLP:CLEAR" as a

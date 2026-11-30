@@ -255,6 +255,36 @@ ENCODED = [
 ]  # fmt: skip
 
 
+SPACED = [
+    "T. L. P.: RED", "T  L  P: RED", "T&nbsp;&nbsp;L&nbsp;&nbsp;P", "T   L   P", "t - l - p", "T.L.P.", "T L P",
+    "(T. L. P.)", "'T. L. P.'", "T.\u00a0L.\u00a0P", "T\nL\nP", "x: T\u2009\u2009L\u2009\u2009P.", "_T_L_P_",
+    "T%20%20L%20%20P", "\u0422. L. \u0420.",
+]  # fmt: skip
+#: Not a standalone spaced label: a letter is missing, joined to a word, or too far away.
+NOT_SPACED = [
+    "T. L. Peterson wrote this", "Mr. T. Lee, P. Smith", "T1 L2 P3", "T and L and P", "TL P", "T LP", "at L. P.",
+    "isn't L.P. Morgan", "doesn\u2019t L. P. Hartley", "T. L.", "L. P. and T.", "P. L. T.", "T    L    P",
+    "T, L. Parker, P", "S. T. L. Pearson", "a b c t l", "CVE-T-LP",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("text", SPACED)
+def test_spaced_letters_are_a_mention(text: str) -> None:
+    assert mentions(text)
+    for texts in ((text,), ("TLP:CLEAR", text), (f"see {text} here",)):
+        assert not is_shareable(feed_text.feed_item_marking("clear", *texts), EXTERNAL_AI)
+
+
+@pytest.mark.parametrize("text", NOT_SPACED)
+def test_ordinary_initials_are_not_a_mention(text: str) -> None:
+    assert feed_text.feed_item_marking("green", text) is G
+
+
+@pytest.mark.parametrize("text", ["T. L. P.: RED", "T  L  P: RED"])
+def test_a_red_after_spaced_letters_is_red(text: str) -> None:
+    assert feed_text.feed_item_marking("clear", text) is R
+
+
 def mentions(text: str) -> bool:
     readings = feed_text._readings(text)
     return readings is not None and any(map(feed_text._MENTION.search, readings))
@@ -526,7 +556,7 @@ def within(seconds: float, call: object, *args: object) -> object:
     "unit",
     [
         "<", "<b", "<!--", "<!-- -", "&amp;", "&#", "%25", "&ampamp;", "%26amp;", "&LT", "TLP ", "TLP:", "tlp:clear ", "tlp:clear/",
-        "t l p ", "traffic light ", "(", "a b ", "\u200b", "<a x='", "T<b>LP</b>", "> <", "level ",
+        "t l p ", "t   l   ", "t. l. p. ", "t   ", "traffic light ", "(", "a b ", "\u200b", "<a x='", "T<b>LP</b>", "> <", "level ",
         "tlp:clear and or ", "and or ", "tlp:clear / x ",
         "tlp level ",
     ],
