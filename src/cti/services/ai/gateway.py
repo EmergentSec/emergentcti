@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import HTTPException
 from sqlalchemy import Date, Integer, Numeric, case, cast, delete, func, or_, select, update
@@ -79,6 +79,7 @@ from cti.services.ai.base import (
 )
 from cti.services.ai.outbound import approval_is_sealed, seal_outcome
 from cti.services.ai.outbound_types import ApprovedOutbound
+from cti.services.ai.pricing_catalog import DefaultPrice, LongContext, default_price
 from cti.services.ai.registry import get_adapter
 
 if TYPE_CHECKING:
@@ -129,12 +130,16 @@ INFERENCE_TEST_MAX_OUTPUT_TOKENS = 1024
 #: bound: no provider documents a limit on the size of search results, and the
 #: search loop bills them again in every round.
 WEB_INPUT_ALLOWANCE_TOKENS = 150_000
-#: The only built-in price: Anthropic's $10 per 1,000 searches (2026-11-30).
+#: xAI's output cap does not cover reasoning (docs.x.ai chat-completions reference,
+#: 2026-11-30), so its reservation adds this. An **allowance**, not a bound.
+XAI_REASONING_ALLOWANCE_TOKENS = 32_000
+#: Anthropic's $10 per 1,000 searches (2026-11-30).
 #: platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
 WEB_SEARCH_USD: dict[AiProvider, Decimal] = {AiProvider.ANTHROPIC: Decimal("0.01")}
 ACTIONS_IN_SCOPE: tuple[AiAction, ...] = tuple(AiAction)
 
 _PER_MTOK = Decimal(1_000_000)
+_ZERO = Decimal(0)
 _USD_QUANTUM = Decimal("0.000001")
 #: Provider responses that prove the request was refused without inference.
 _NOT_BILLABLE_STATUSES = frozenset({400, 401, 403, 404})
@@ -197,8 +202,37 @@ class PreDispatchTimeoutError(HTTPException):
 
 @dataclass(frozen=True, slots=True)
 class Pricing:
+    """The effective price of one model: the admin's, else the catalog's."""
+
     input_usd_per_mtok: Decimal
     output_usd_per_mtok: Decimal
+    long_context: LongContext | None = None
+    #: See :attr:`DefaultPrice.cache_write`.
+    cache_write_usd_per_mtok: Decimal | None = None
+    source: Literal["admin", "default"] = "admin"
+
+    @property
+    def input_factor(self) -> Decimal:
+        if self.cache_write_usd_per_mtok is None:
+            return Decimal(1)
+        return self.cache_write_usd_per_mtok / self.input_usd_per_mtok
+
+    def rates(self, input_tokens: int) -> tuple[Decimal, Decimal]:
+        """Input and output price of a request with this many input tokens."""
+        tier = self.long_context
+        if tier is not None and input_tokens >= tier.above_tokens:
+            return tier.input * self.input_factor, tier.output
+        return self.input_usd_per_mtok * self.input_factor, self.output_usd_per_mtok
+
+
+def default_pricing(price: DefaultPrice) -> Pricing:
+    return Pricing(
+        input_usd_per_mtok=price.input,
+        output_usd_per_mtok=price.output,
+        long_context=price.long_context,
+        cache_write_usd_per_mtok=price.cache_write,
+        source="default",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,24 +296,31 @@ def reservation_upper_bound(
     pricing: Pricing | None,
     *,
     web_search_usd: Decimal | None = None,
+    reasoning_allowance: int = 0,
 ) -> Decimal | None:
     """The most this request can cost, or None when the model is unpriced.
 
     Rounded up, so the reservation never understates the bound. With web tools
-    (``web_search_usd``, the price of one search) it is an allowance, not a bound.
+    (``web_search_usd``, the price of one search) or a ``reasoning_allowance`` it is
+    an allowance, not a bound.
     """
     if pricing is None:
         return None
     input_tokens = input_token_upper_bound(prompt)
     if web_search_usd is not None:
         input_tokens += WEB_INPUT_ALLOWANCE_TOKENS
+    input_rate, output_rate = pricing.rates(input_tokens)
     total = (
-        Decimal(input_tokens) * pricing.input_usd_per_mtok
-        + Decimal(max_output_tokens) * pricing.output_usd_per_mtok
+        Decimal(input_tokens) * input_rate
+        + Decimal(max_output_tokens + reasoning_allowance) * output_rate
     ) / _PER_MTOK
     if web_search_usd is not None:
         total += MAX_SEARCHES * web_search_usd
     return _usd(total, ROUND_CEILING)
+
+
+def reasoning_allowance(provider: AiProvider) -> int:
+    return XAI_REASONING_ALLOWANCE_TOKENS if provider is AiProvider.XAI else 0
 
 
 def output_limit(action: AiAction, policy_limit: int) -> int:
@@ -295,6 +336,7 @@ def estimate_cost(
     *,
     web: WebActivity | None = None,
     web_search_usd: Decimal | None = None,
+    cache_write_extra: Decimal = _ZERO,
 ) -> Decimal | None:
     """A local estimate, only when all counts are known and the model is priced."""
     if pricing is None or input_tokens is None or output_tokens is None:
@@ -304,9 +346,10 @@ def estimate_cost(
         if web is None or web.billed_searches is None:
             return None
         fees = web.billed_searches * web_search_usd
+    input_rate, output_rate = pricing.rates(input_tokens)
     total = (
-        Decimal(input_tokens) * pricing.input_usd_per_mtok
-        + Decimal(output_tokens) * pricing.output_usd_per_mtok
+        (Decimal(input_tokens) + cache_write_extra) * input_rate
+        + Decimal(output_tokens) * output_rate
     ) / _PER_MTOK
     return _usd(total + fees)
 
@@ -454,7 +497,8 @@ async def _locked_policy(db: AsyncSession) -> AiUsagePolicy:
 async def read_pricing(db: AsyncSession, provider: AiProvider, model: str) -> Pricing | None:
     row = await db.get(AiModelPricing, (provider.value, model))
     if row is None:
-        return None
+        default = default_price(provider, model)
+        return None if default is None else default_pricing(default)
     return Pricing(
         input_usd_per_mtok=Decimal(row.input_usd_per_mtok),
         output_usd_per_mtok=Decimal(row.output_usd_per_mtok),
@@ -556,7 +600,11 @@ async def _admit(
 
             limit = output_limit(action, policy.max_output_tokens)
             reserved = reservation_upper_bound(
-                prompt, limit, pricing, web_search_usd=_web_search_usd(action, provider)
+                prompt,
+                limit,
+                pricing,
+                web_search_usd=_web_search_usd(action, provider),
+                reasoning_allowance=reasoning_allowance(provider),
             )
             if policy.monthly_budget_usd is not None:
                 start, end = month_bounds(*current_month(now))
@@ -661,6 +709,7 @@ async def reconcile(
         pricing,
         web=usage.web if usage is not None else None,
         web_search_usd=web_search_usd,
+        cache_write_extra=usage.cache_write_extra if usage is not None else _ZERO,
     )
     async with db_factory() as db:
         result = await db.execute(
@@ -916,6 +965,7 @@ async def run_inference(
         admitted.pricing,
         web=usage.web,
         web_search_usd=web_search_usd,
+        cache_write_extra=usage.cache_write_extra,
     )
     reported = usage.input_tokens is not None or usage.output_tokens is not None
     return InferenceOutcome(

@@ -164,7 +164,8 @@ export function AiGuardrailsForm() {
             <fieldset className="space-y-2">
               <legend className="text-sm font-medium text-foreground">Unpriced models</legend>
               <p className="text-xs text-muted-foreground">
-                When no local pricing row exists, block the request or permit it with a conservative reservation.
+                When a model has no default price and no admin has set one, block the request or permit it with an
+                unknown cost.
               </p>
               <div className="flex flex-col gap-2 sm:flex-row sm:gap-6">
                 <label className="flex cursor-pointer items-center gap-2 text-sm">

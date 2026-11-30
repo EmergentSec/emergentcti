@@ -7,6 +7,7 @@ server-tools, handling-stop-reasons), read 2026-11-30.
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -531,3 +532,52 @@ async def test_a_search_hit_does_not_need_its_labels(httpx_mock: HTTPXMock, fiel
 @pytest.mark.parametrize("url", ["https://x.example/\ud800", "https://x.example/\x7f"])
 async def test_a_source_is_storable(httpx_mock: HTTPXMock, url: str) -> None:
     assert source_url(url) is None
+
+
+# ── Cache writes cost more than input (#44) ────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("breakdown", "extra"),
+    [
+        ({"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 0}, "250"),
+        ({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 1000}, "1000"),
+        ({"ephemeral_5m_input_tokens": 400, "ephemeral_1h_input_tokens": 600}, "700"),
+        # Not said, or nonsense: the dearer write.
+        (None, "1000"),
+        ({}, "1000"),
+        ({"ephemeral_5m_input_tokens": "1000"}, "1000"),
+        ({"ephemeral_5m_input_tokens": 5000}, "1000"),
+        ({"ephemeral_5m_input_tokens": -1}, "1000"),
+    ],
+)
+async def test_cache_writes_carry_their_surcharge(
+    httpx_mock: HTTPXMock, breakdown: Any, extra: str
+) -> None:
+    usage = await research(
+        httpx_mock,
+        message(
+            SEARCH,
+            result("https://a.example/"),
+            text("x"),
+            input_tokens=10,
+            cache_creation_input_tokens=1000,
+            cache_creation=breakdown,
+        ),
+    )
+    assert usage.input_tokens == 1010
+    assert usage.cache_write_extra == Decimal(extra)
+
+
+async def test_the_writer_counts_cached_input_too(httpx_mock: HTTPXMock) -> None:
+    httpx_mock.add_response(
+        url=URL,
+        json=message(
+            text("x"),
+            input_tokens=10,
+            cache_read_input_tokens=100,
+            cache_creation_input_tokens=1000,
+        ),
+    )
+    usage = await AnthropicAdapter().complete(KEY, MODEL, "p", 10, options=WRITE)
+    assert (usage.input_tokens, usage.cache_write_extra) == (1110, Decimal(1000))

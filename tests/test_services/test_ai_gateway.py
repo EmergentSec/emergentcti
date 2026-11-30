@@ -1247,10 +1247,9 @@ async def test_an_unreported_search_count_keeps_the_reservation(
 async def test_permitted_unpriced_research_has_an_unknown_cost(
     db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
 ) -> None:
-    await db_session.execute(delete(AiModelPricing))
     await set_policy(db_session, unpriced_model_policy="permit")
     httpx_mock.add_response(url=MESSAGES_URL, json=web_message())
-    await run_research()
+    await run_research("claude-mythos-preview")  # Has web tools, but no published price.
     (row,) = await records(db_session)
     assert (row.reserved_usd, row.cost_usd, row.cost_source) == (None, None, "unknown")
 
@@ -1455,3 +1454,86 @@ async def test_the_same_content_can_be_approved_and_sent_again(
     ok_response(httpx_mock)
     for _ in range(2):
         assert (await run(**content_call(approved=mint_test_approval()))).ok
+
+
+# ── Default prices (#44) ───────────────────────────────────────────────────
+
+
+async def test_a_listed_model_is_priced_without_an_admin(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await db_session.execute(delete(AiModelPricing))
+    await db_session.commit()
+    httpx_mock.add_response(url=MESSAGES_URL, json=web_message())
+    outcome = await run_research()
+    (row,) = await records(db_session)
+    assert row.reserved_usd == Decimal("0.510140")
+    assert outcome.cost_usd == row.cost_usd == Decimal("0.033000")
+    # The default is not written down: a catalog update applies.
+    assert (await db_session.execute(select(AiModelPricing.__table__))).all() == []
+
+
+async def test_an_admin_price_wins_and_deleting_it_returns_to_the_default(
+    db_session: AsyncSession, anthropic: None
+) -> None:
+    row = await db_session.get(AiModelPricing, ("anthropic", WEB_MODEL))
+    assert row is not None
+    row.input_usd_per_mtok, row.output_usd_per_mtok = Decimal("7"), Decimal("9")
+    await db_session.commit()
+    pricing = await gateway.read_pricing(db_session, AiProvider.ANTHROPIC, WEB_MODEL)
+    assert pricing is not None
+    assert (pricing.rates(1), pricing.source) == ((Decimal("7"), Decimal("9")), "admin")
+    await db_session.delete(row)
+    await db_session.commit()
+    pricing = await gateway.read_pricing(db_session, AiProvider.ANTHROPIC, WEB_MODEL)
+    assert pricing is not None
+    assert (pricing.rates(1), pricing.source) == ((Decimal("2"), Decimal("10")), "default")
+
+
+async def test_an_admin_price_has_no_tiers_of_the_default(db_session: AsyncSession) -> None:
+    db_session.add(
+        AiModelPricing(
+            provider="anthropic",
+            model="claude-haiku-5-5",
+            input_usd_per_mtok=Decimal("0.05"),
+            output_usd_per_mtok=Decimal("0.25"),
+        )
+    )
+    await db_session.commit()
+    pricing = await gateway.read_pricing(db_session, AiProvider.ANTHROPIC, "claude-haiku-5-5")
+    assert pricing is not None
+    assert pricing.rates(500_000) == (Decimal("0.05"), Decimal("0.25"))
+
+
+async def test_a_default_price_counts_against_the_budget(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime]
+) -> None:
+    await db_session.execute(delete(AiModelPricing))
+    await set_policy(db_session, monthly_budget_usd=Decimal("0.5"))
+    with pytest.raises(gateway.GatewayRejectionError) as caught:
+        await run_research()
+    assert caught.value.error.category == AiErrorCategory.BUDGET_EXCEEDED
+
+
+async def test_an_unlisted_model_is_still_blocked(
+    db_session: AsyncSession, configured: None
+) -> None:
+    with pytest.raises(gateway.GatewayRejectionError) as caught:
+        await run()
+    assert caught.value.error.category == AiErrorCategory.MODEL_BLOCKED_UNPRICED
+
+
+async def test_reported_cache_writes_are_settled_at_their_factor(
+    db_session: AsyncSession, anthropic: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(
+        url=MESSAGES_URL,
+        json=web_message(
+            cache_creation_input_tokens=10_000,
+            cache_creation={"ephemeral_5m_input_tokens": 10_000, "ephemeral_1h_input_tokens": 0},
+        ),
+    )
+    await run_research()
+    (row,) = await records(db_session)
+    # (1,000 + 10,000 x 1.25) x $2 + 100 x $10, per million, + 3 x $0.01
+    assert (row.input_tokens, row.cost_usd) == (11_000, Decimal("0.058000"))

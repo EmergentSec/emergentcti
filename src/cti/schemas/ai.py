@@ -241,6 +241,7 @@ class AiInferencePreview(BaseModel):
     content: str
     max_output_tokens: int
     pricing_known: bool
+    pricing_source: Literal["admin", "default"] | None
     estimated_max_cost_usd: str | None
     policy_decision: Literal["allowed", "blocked_unpriced", "over_budget"]
     destination_note: str
@@ -351,12 +352,31 @@ class AiUsagePolicyUpdate(BaseModel):
         return str(_decimal(value, places=4, maximum=_MAX_BUDGET, field="monthly_budget_usd"))
 
 
-class AiModelPricingOut(BaseModel):
-    provider: AiProvider
-    model: str
+class AiLongContextPrice(BaseModel):
+    """Prices of a whole request whose prompt has at least ``above_tokens``."""
+
+    above_tokens: int
     input_usd_per_mtok: str
     output_usd_per_mtok: str
+
+
+class AiModelPricingOut(BaseModel):
+    """The effective price of one model and where it comes from."""
+
+    provider: AiProvider
+    model: str
+    source: Literal["admin", "default", "none"]
+    input_usd_per_mtok: str | None
+    output_usd_per_mtok: str | None
+    #: When an admin set it.
     updated_at: datetime | None
+    #: When the default was read from ``source_url``.
+    as_of: str | None
+    source_url: str | None
+    long_context: AiLongContextPrice | None
+    #: Set when estimates use another input price, because any input may be a cache write.
+    estimate_input_usd_per_mtok: str | None
+    in_use: bool
 
 
 class AiModelPricingList(BaseModel):

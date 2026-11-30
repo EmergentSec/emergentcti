@@ -38,7 +38,7 @@ export function formatUtcMonthLabel(month: string): string {
 export function inferenceTestBlockReason(decision: string): string | null {
   switch (decision) {
     case 'blocked_unpriced':
-      return 'This model has no local pricing row and your policy blocks unpriced models.'
+      return 'This model has no known pricing and your policy blocks unpriced models.'
     case 'over_budget':
       return 'Sending this test would exceed the configured monthly budget estimate.'
     case 'allowed':

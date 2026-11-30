@@ -202,7 +202,7 @@ export function AiUsagePanel() {
         <div className="flex gap-3 rounded-xl border border-border bg-surface2 p-4">
           <Info size={18} aria-hidden="true" className="mt-0.5 shrink-0 text-primary" />
           <p className="text-sm text-muted-foreground">
-            Costs shown here are local estimates from admin-entered pricing, not provider invoices.
+            Costs shown here are local estimates from the model prices below, not provider invoices.
           </p>
         </div>
 

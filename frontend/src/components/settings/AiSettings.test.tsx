@@ -38,6 +38,7 @@ vi.mock('@/hooks/useAiUsage', () => ({
   useDeleteAiPricingRow: () => ({ mutate: vi.fn(), isPending: false }),
   useAiInferenceTestPreview: (...args: unknown[]) => mockPreview(...args),
   invalidateAiSpendQueries: vi.fn(),
+  aiPricingKey: ['ai-pricing'],
 }))
 
 const mockToast = vi.fn()
@@ -394,7 +395,7 @@ describe('AiSettings', () => {
     const dialog = screen.getByRole('dialog', { name: 'Send a test prompt?' })
     const send = within(dialog).getByRole('button', { name: 'Send test prompt' }) as HTMLButtonElement
     expect(send.disabled).toBe(true)
-    expect(within(dialog).getByText(/no local pricing row/)).toBeTruthy()
+    expect(within(dialog).getByText(/no known pricing/)).toBeTruthy()
   })
 
   it('disables inference confirm when the preview says over budget', async () => {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 from cti.schemas.ai import AiErrorCategory, AiModel
@@ -134,6 +135,8 @@ class AnthropicAdapter(AiProviderAdapter):
 
     def _read(self, payload: dict[str, object], *, web: bool) -> AdapterUsage:
         usage = parse_usage(payload, "input_tokens", "output_tokens")
+        input_tokens = _all_input_tokens(payload, usage.input_tokens)
+        extra = _cache_write_extra(payload)
         raw = payload.get("stop_reason")
         stop = raw if isinstance(raw, str) and raw in _STOP_REASONS else "other"
         truncated = self._is_truncated(payload)
@@ -142,24 +145,26 @@ class AnthropicAdapter(AiProviderAdapter):
             incomplete = _INCOMPLETE.get(stop, AiErrorCategory.PROVIDER_ERROR)
         if not web:
             return AdapterUsage(
-                usage.input_tokens,
+                input_tokens,
                 usage.output_tokens,
                 text=extract_completion_text(payload),
                 truncated=truncated,
                 incomplete=incomplete,
                 stop_reason=stop,
+                cache_write_extra=extra,
             )
         text, activity = read_web_answer(payload)
         if not truncated and incomplete is None and not activity.retrieved:
             incomplete = AiErrorCategory.RESEARCH_NOT_PERFORMED
         return AdapterUsage(
-            _all_input_tokens(payload, usage.input_tokens),
+            input_tokens,
             usage.output_tokens,
             text=text,
             truncated=truncated,
             incomplete=incomplete,
             stop_reason=stop,
             web=activity,
+            cache_write_extra=extra,
         )
 
 
@@ -174,3 +179,24 @@ def _all_input_tokens(payload: dict[str, object], uncached: int | None) -> int |
         count = parse_token_count(value)
         total = None if total is None or count is None else total + count
     return total
+
+
+def _cache_write_extra(payload: dict[str, object]) -> Decimal:
+    """A 5-minute cache write costs 1.25x input and a 1-hour one 2x.
+
+    platform.claude.com/docs/en/about-claude/pricing (2026-11-30). A write whose
+    duration is not reported counts as the dearer one.
+    """
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return Decimal(0)
+    writes = parse_token_count(usage.get("cache_creation_input_tokens")) or 0
+    breakdown = usage.get("cache_creation")
+    five = (
+        parse_token_count(breakdown.get("ephemeral_5m_input_tokens"))
+        if isinstance(breakdown, dict)
+        else None
+    )
+    if five is None or five > writes:
+        five = 0
+    return Decimal("0.25") * five + (writes - five)

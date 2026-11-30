@@ -12,7 +12,7 @@ import {
   runAiInferenceTest,
 } from '@/api/ai'
 import type { AiDefault, AiModelRole, AiProvider } from '@/types/ai'
-import { invalidateAiSpendQueries } from './useAiUsage'
+import { aiPricingKey, invalidateAiSpendQueries } from './useAiUsage'
 
 export const aiSettingsKey = ['ai-settings'] as const
 export const aiModelsKey = (provider: AiProvider) => ['ai-models', provider] as const
@@ -44,6 +44,7 @@ export function useRefreshAiModels() {
     onSuccess: (list, provider) => {
       queryClient.setQueryData(aiModelsKey(provider), list)
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
     },
   })
 }
@@ -61,6 +62,7 @@ export function useSaveAiKey() {
     gcTime: 0,
     onSuccess: (_status, { provider }) => {
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
       queryClient.invalidateQueries({ queryKey: aiModelsKey(provider) })
     },
   })
@@ -72,6 +74,7 @@ export function useRemoveAiProvider() {
     mutationFn: (provider: AiProvider) => deleteAiProvider(provider),
     onSuccess: (_void, provider) => {
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
       queryClient.removeQueries({ queryKey: aiModelsKey(provider) })
     },
   })
@@ -104,6 +107,7 @@ export function useSetAiDefault() {
     mutationFn: (payload: AiDefault) => putAiDefault(payload),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
     },
   })
 }
@@ -114,6 +118,7 @@ export function useClearAiDefault() {
     mutationFn: () => deleteAiDefault(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
     },
   })
 }
@@ -125,6 +130,7 @@ export function useSetAiRole() {
       putAiRole(role, payload),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
     },
   })
 }
@@ -135,6 +141,7 @@ export function useClearAiRole() {
     mutationFn: (role: AiModelRole) => deleteAiRole(role),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: aiSettingsKey })
+      queryClient.invalidateQueries({ queryKey: aiPricingKey })
     },
   })
 }

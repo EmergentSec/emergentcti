@@ -131,6 +131,7 @@ export interface AiInferenceTestPreview {
   content: string
   max_output_tokens: number
   pricing_known: boolean
+  pricing_source: 'admin' | 'default' | null
   estimated_max_cost_usd: string | null
   policy_decision: AiInferencePolicyDecision
   destination_note: string
@@ -241,12 +242,26 @@ export interface AiUsagePolicy {
   updated_at: string | null
 }
 
+/** Mirrors backend `AiModelPricingOut`: the effective price and where it comes from. */
 export interface AiModelPricingRow {
   provider: AiProvider
   model: string
-  input_usd_per_mtok: string
-  output_usd_per_mtok: string
+  source: 'admin' | 'default' | 'none'
+  input_usd_per_mtok: string | null
+  output_usd_per_mtok: string | null
+  /** When an admin set it. */
   updated_at: string | null
+  /** When the default was read from `source_url`. */
+  as_of: string | null
+  source_url: string | null
+  long_context: {
+    above_tokens: number
+    input_usd_per_mtok: string
+    output_usd_per_mtok: string
+  } | null
+  /** Set when estimates use another input price, because any input may be a cache write. */
+  estimate_input_usd_per_mtok: string | null
+  in_use: boolean
 }
 
 export interface AiPricingList {

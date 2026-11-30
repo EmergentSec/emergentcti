@@ -125,7 +125,7 @@ class AiUsagePolicy(Base):
 
 
 class AiModelPricing(Base):
-    """Admin-entered prices. No built-in price table ships."""
+    """Admin-entered prices. They override ``services.ai.pricing_catalog``."""
 
     __tablename__ = "ai_model_pricing"
     __table_args__ = (

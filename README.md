@@ -194,9 +194,11 @@ provider's console: those are the real safeguard.
   (every attempt counts, failures included), and whether models with no pricing
   are blocked (the default) or permitted. Changes are audited as
   `ai_usage_policy.update`.
-- **Pricing** (`/api/v1/settings/ai/pricing`) is admin-entered per provider and
-  model, in USD per million input and output tokens. No price table ships. Changes
-  are audited as `ai_pricing.update` and `ai_pricing.delete`.
+- **Pricing** (`/api/v1/settings/ai/pricing`) defaults to the standard API price
+  each provider published on the date shown, in USD per million input and output
+  tokens (Anthropic, OpenAI and xAI; OpenRouter has no defaults). An admin's price
+  overrides it, and deleting that returns to the default. Changes are audited as
+  `ai_pricing.update` and `ai_pricing.delete`.
 - **Before sending**, the server reserves the most the request could cost:
   `(UTF-8 bytes of the prompt + 64) × input price + max output tokens × output price`.
   It rejects the request without contacting the provider if the model is unpriced

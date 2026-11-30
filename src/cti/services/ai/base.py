@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -43,7 +44,7 @@ _ERROR_MESSAGES: dict[AiErrorCategory, str] = {
         "The local AI request rate limit was reached. Try again in a minute."
     ),
     AiErrorCategory.MODEL_BLOCKED_UNPRICED: (
-        "This model has no pricing and the usage policy blocks unpriced models."
+        "This model has no known price and the usage policy blocks unpriced models."
     ),
     AiErrorCategory.SHARING_FORBIDDEN: (
         "Sharing this content with an external AI provider is not allowed."
@@ -190,6 +191,8 @@ class AdapterUsage:
     #: A known stop reason or "other"; never provider free text.
     stop_reason: str | None = None
     web: WebActivity | None = None
+    #: What reported cache writes cost beyond input, in input-token equivalents.
+    cache_write_extra: Decimal = Decimal(0)
 
 
 def parse_token_count(value: object) -> int | None:
@@ -253,6 +256,12 @@ class AiProviderAdapter(ABC):
             and isinstance(choices[0], dict)
             and choices[0].get("finish_reason") == "length"
         )
+
+    def _read_usage(
+        self, payload: dict[str, object], input_field: str, output_field: str
+    ) -> AdapterUsage:
+        """Billed token counts; xAI overrides this."""
+        return parse_usage(payload, input_field, output_field)
 
     @property
     def host(self) -> str:
@@ -393,7 +402,7 @@ class AiProviderAdapter(ABC):
             max_output_tokens=max_output_tokens,
             timeout=timeout,
         )
-        usage = parse_usage(payload, input_field, output_field)
+        usage = self._read_usage(payload, input_field, output_field)
         truncated = self._is_truncated(payload)
         if not extract_text:
             return AdapterUsage(usage.input_tokens, usage.output_tokens, truncated=truncated)

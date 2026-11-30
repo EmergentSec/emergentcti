@@ -25,6 +25,7 @@ from cti.schemas.ai import (
     AiErrorCategory,
     AiInferencePreview,
     AiInferenceResult,
+    AiLongContextPrice,
     AiModel,
     AiModelList,
     AiModelPricingList,
@@ -51,6 +52,7 @@ from cti.schemas.ai import (
 from cti.services.ai import gateway
 from cti.services.ai.base import INFERENCE_PROMPT, AiAdapterError, make_ai_error, sorted_models
 from cti.services.ai.catalog import fallback_models
+from cti.services.ai.pricing_catalog import OFFICIAL_HOSTS, default_price
 from cti.services.ai.registry import get_adapter
 
 if TYPE_CHECKING:
@@ -532,7 +534,12 @@ async def inference_preview(
     policy = await gateway.read_policy(db)
     pricing = await gateway.read_pricing(db, provider, model)
     limit = gateway.output_limit(AiAction.INFERENCE_TEST, policy.max_output_tokens)
-    reserved = gateway.reservation_upper_bound(INFERENCE_PROMPT, limit, pricing)
+    reserved = gateway.reservation_upper_bound(
+        INFERENCE_PROMPT,
+        limit,
+        pricing,
+        reasoning_allowance=gateway.reasoning_allowance(provider),
+    )
     decision: str = "allowed"
     if pricing is None and policy.unpriced_model_policy != UnpricedModelPolicy.PERMIT:
         decision = "blocked_unpriced"
@@ -550,6 +557,7 @@ async def inference_preview(
             "content": INFERENCE_PROMPT,
             "max_output_tokens": limit,
             "pricing_known": pricing is not None,
+            "pricing_source": None if pricing is None else pricing.source,
             "estimated_max_cost_usd": gateway.format_usd(reserved),
             "policy_decision": decision,
             "destination_note": f"Sent to {display_name} ({get_adapter(provider).host})",
@@ -866,25 +874,86 @@ async def update_usage_policy(db: AsyncSession, update: AiUsagePolicyUpdate) -> 
     return policy_out(policy)
 
 
-def pricing_out(row: AiModelPricing) -> AiModelPricingOut:
-    return AiModelPricingOut.model_validate(
-        {
-            "provider": row.provider,
-            "model": row.model,
-            "input_usd_per_mtok": _price_str(row.input_usd_per_mtok),
-            "output_usd_per_mtok": _price_str(row.output_usd_per_mtok),
-            "updated_at": gateway.as_utc(row.updated_at) if row.updated_at else None,
-        }
+def pricing_out(row: AiModelPricing, *, in_use: bool = False) -> AiModelPricingOut:
+    """An admin's own price."""
+    return AiModelPricingOut(
+        provider=AiProvider(row.provider),
+        model=row.model,
+        source="admin",
+        input_usd_per_mtok=_price_str(row.input_usd_per_mtok),
+        output_usd_per_mtok=_price_str(row.output_usd_per_mtok),
+        updated_at=gateway.as_utc(row.updated_at) if row.updated_at else None,
+        as_of=None,
+        source_url=None,
+        long_context=None,
+        estimate_input_usd_per_mtok=None,
+        in_use=in_use,
+    )
+
+
+def _default_out(provider: AiProvider, model: str, *, in_use: bool) -> AiModelPricingOut:
+    """The catalog's price, or that there is none."""
+    price = default_price(provider, model)
+    tier = None if price is None else price.long_context
+    return AiModelPricingOut(
+        provider=provider,
+        model=model,
+        source="none" if price is None else "default",
+        input_usd_per_mtok=None if price is None else _price_str(price.input),
+        output_usd_per_mtok=None if price is None else _price_str(price.output),
+        updated_at=None,
+        as_of=None if price is None else price.as_of,
+        source_url=None if price is None else price.source_url,
+        long_context=(
+            None
+            if tier is None
+            else AiLongContextPrice(
+                above_tokens=tier.above_tokens,
+                input_usd_per_mtok=_price_str(tier.input),
+                output_usd_per_mtok=_price_str(tier.output),
+            )
+        ),
+        estimate_input_usd_per_mtok=(
+            None
+            if price is None or price.cache_write is None
+            else _price_str(price.cache_write)
+        ),
+        in_use=in_use,
     )
 
 
 async def list_pricing(db: AsyncSession) -> AiModelPricingList:
-    rows = (
-        await db.scalars(
-            select(AiModelPricing).order_by(AiModelPricing.provider, AiModelPricing.model)
-        )
-    ).all()
-    return AiModelPricingList(items=[pricing_out(row) for row in rows])
+    """Admin prices, the selected models, and what configured providers list.
+
+    OpenRouter lists hundreds of models and has no defaults, so its models appear
+    only when selected or priced.
+    """
+    rows = {
+        (AiProvider(row.provider), row.model): row
+        for row in (await db.scalars(select(AiModelPricing))).all()
+    }
+    selected = set()
+    settings = await get_settings(db)
+    for choice in (settings.default, settings.roles.research, settings.roles.writer):
+        if choice is not None:
+            selected.add((choice.provider, choice.model))
+    listed = set()
+    for config in (await db.scalars(select(AiProviderConfig))).all():
+        if config.provider in OFFICIAL_HOSTS:
+            models = _cached_models(config) or fallback_models(config.provider)
+            listed.update((config.provider, model.id) for model in models)
+    keys = sorted(
+        {*rows, *selected, *listed},
+        key=lambda key: (key not in selected, key not in rows, key[0].value, key[1]),
+    )
+    return AiModelPricingList(
+        items=[
+            pricing_out(rows[key], in_use=key in selected)
+            if key in rows
+            else _default_out(*key, in_use=key in selected)
+            for key in keys
+        ]
+    )
 
 
 async def get_pricing(
