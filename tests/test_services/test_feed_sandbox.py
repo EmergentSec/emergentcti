@@ -495,6 +495,40 @@ def test_hung_child_is_killed_and_reaped(script: str, monkeypatch: pytest.Monkey
     # Reaping is checked by the autouse fixture.
 
 
+def test_child_that_reads_part_then_writes_does_not_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The input pipe then has room, but not for a whole chunk."""
+    monkeypatch.setattr(feed_sandbox, "DEADLINE_SECONDS", 5.0)
+    child_runs(
+        monkeypatch,
+        """
+        import os, sys, time
+        time.sleep(0.5)
+        os.read(0, 8192)
+        time.sleep(0.5)
+        for _ in range(8): print('{"title":"' + "x" * 1_000_000 + '"}')
+        print('{"end": 8}', flush=True)
+        while os.read(0, 65536): pass
+        """,
+    )
+    # On a thread: a blocked write cannot be interrupted by the deadline.
+    entries: list[object] = []
+    document = b"y" * 8_000_000
+    thread = threading.Thread(
+        target=lambda: entries.extend(feed_sandbox.parse(document).entries), daemon=True
+    )
+    thread.start()
+    thread.join(10)
+    assert len(entries) == 8
+
+
+def test_child_that_stops_reading_may_still_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = "import os, time; os.close(0); time.sleep(0.5); print('{\"end\": 0}')"
+    child_runs(monkeypatch, script)
+    assert feed_sandbox.parse(b"y" * 8_000_000).entries == []
+
+
 def test_child_that_exits_without_reading_is_handled(monkeypatch: pytest.MonkeyPatch) -> None:
     child_runs(monkeypatch, "print('{\"end\": 0}')")
     assert feed_sandbox.parse(b"y" * 8_000_000).entries == []
@@ -547,7 +581,8 @@ def test_no_orphan_when_the_process_ends(ending: str) -> None:
     code = f"""
         import sys, threading, time, os
         from cti.services.threat_intel import feed_sandbox
-        document = b'<rss><channel><item><description>&lt;p style="' + b" " * 400_000 + b'"&gt;'
+        document = (b'<rss><channel><item><description>&lt;p style="' + b" " * 400_000
+                    + b'"&gt;</description></item></channel></rss>')
         threading.Thread(target=feed_sandbox.parse, args=(document,), daemon=True).start()
         me = os.getpid()
         while True:
@@ -568,6 +603,7 @@ def test_no_orphan_when_the_process_ends(ending: str) -> None:
     try:
         assert parent.stdout is not None
         pid = int(parent.stdout.readline())
+        assert b"_feed_parse_worker" in Path(f"/proc/{pid}/cmdline").read_bytes()
         if ending != "exit":
             parent.send_signal(getattr(signal, ending))
         parent.wait(10)
