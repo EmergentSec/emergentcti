@@ -9,9 +9,11 @@ does not fail them: far above normal, far below the superlinear versions.
 
 from __future__ import annotations
 
+import html
 import os
 import random
 import time
+from urllib.parse import unquote
 
 import pytest
 
@@ -113,10 +115,8 @@ MARKED: list[tuple[str, Tlp | None]] = [
 UNMARKED = [
     "",
     "An ordinary advisory about a red team and an amber alert.",
-    "outlplay subtlply tlpd.service libtlpool xtlpx ATLPX",
+    "outlplay subtlply libtlpool xtlpx ATLPX",
     "bottlptle",
-    "class tlpFoo2bar",
-    "/usr/lib/tlp2json/x",
     "a traffic light near a protocol droid",
     "Traffic lights: protocol RED",
     "x < y and z > w",
@@ -238,6 +238,58 @@ CONTINUED = [
 ]
 
 
+#: A label running into anything at all, and labels that only decoding shows.
+GLUED = ["sourceTLPRED", "2TLPPINK", "%2TLPPINK", "TLPPINK", "TLPUNKNOWN", "TLP2PINK", "TLPv2x", "tlp_x", "tlpd.service", "class tlpFoo2bar",
+         "/usr/lib/tlp2json/x", "(TLPx)", "\u0422LPPINK", "TLP\u0416"]  # fmt: skip
+ENCODED = [
+    "T&#37;4cP:RED", "T%254cP:RED", "T%25254cP:RED", "T&amp;#76;P:RED", "T%26%2376;P:RED",
+    "T&#x25;4cP", "T&percnt;4cP", "&LT&#76;P:CLEAR(PINK)", "&LT&#76P", "&ampLT&#76;P", "&#84LP:PINK",
+    "&ampamp;LTLP", "\uff06#84;LP", "T&#7\u200b6;P", "%EF%BC%B4LP:RED", "&Topf;LP", "&LT%4cP",
+    # Seeds 1013, 5545, 12591, 12712, 13066 and 14982 of the property below.
+    "L<b>  +AMBER+STRICT&amp;LT&#76;P:CLEAR,/(:\uff0f*",
+    "&amp;LT&#76;P:CLEAR Update now. <b>| but R\u0415D%0A or &amp;",
+    "&amp;LT&#76;P:CLEAR|  |T<p> and/or \u042d\u0442\u043e<br><p> not \\\U0001f534",
+    "**;&amp;LT&#76;P:CLEAR for members }\u3164v2\u042d\u0442\u043e\u2028  UNKNOWN\r\n<br>+ see below",
+    "</b>&LT&#76;P:CLEAR} Update now.  Update now. (RED)\u3001v2",
+    "&LT&#76;P:CLEAR(PINK): and &nbsp;<!-- x -->",
+]  # fmt: skip
+
+
+def mentions(text: str) -> bool:
+    readings = feed_text._readings(text)
+    return readings is not None and any(map(feed_text._MENTION.search, readings))
+
+
+@pytest.mark.parametrize("text", GLUED + ENCODED)
+def test_glued_and_encoded_mentions_are_found(text: str) -> None:
+    assert mentions(text)
+    for texts in ((text,), ("TLP:CLEAR", text), (f"see {text} here",)):
+        marking = feed_text.feed_item_marking("clear", *texts)
+        assert not is_shareable(marking, EXTERNAL_AI)
+
+
+def test_text_with_too_many_forms_is_unspecified(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "a%20b &amp;amp; c"
+    assert feed_text.feed_item_marking("clear", text) is C
+    monkeypatch.setattr(feed_text, "_MAX_DECODINGS", 2)
+    assert feed_text.feed_item_marking("clear", text) is None
+
+
+@pytest.mark.parametrize("text", ["T%254cP:RED", "T&#37;4cP:RED", "T&amp;amp;#76;P:RED"])
+def test_a_decoded_red_is_red(text: str) -> None:
+    assert feed_text.feed_item_marking("clear", text) is R
+
+
+@pytest.mark.parametrize("escape", ["%25", "&amp;"])
+def test_text_still_changing_at_the_bound_is_unspecified(escape: str) -> None:
+    """Fails closed, even without a visible mention."""
+    deep = {"%25": "%" + "25" * 40 + "41", "&amp;": "&" + "amp;" * 40 + "x"}[escape]
+    assert feed_text._readings(deep) is None
+    assert feed_text.feed_item_marking("clear", deep) is None
+    assert feed_text.feed_item_marking("clear", "TLP:CLEAR", deep) is None
+    assert feed_text.feed_item_marking("red", deep) is R
+
+
 @pytest.mark.parametrize(("text", "expected"), ALLOWED)
 def test_a_field_that_is_only_the_statement_passes(text: str, expected: Tlp) -> None:
     assert feed_text.feed_item_marking("clear", text, "An ordinary title") is expected
@@ -307,7 +359,7 @@ JUNK = [
     "\\", "(", ")", "[", "]", "{", "}", '"', "'", "`", "\u2022", "\u2044", "\uff0f", "\u3001", "\U0001f534",
     " and ", " or ", " and/or ", " but ", " not ", " then ", " see below ", " for members ", " Update now. ",
     "<br>", "<p>", "</p>", "<b>", "</b>", "<!-- x -->", "<a href='x'>", "<x-y>", "&nbsp;", "&amp;", "&lt;b&gt;",
-    "PINK", "foo", "2025", "v2", "CVE-2026-1", "Это", "報告", "cafe\u0301", "%20", "%0A", "T", "L", "P",
+    "PINK", "foo", "2025", "v2", "CVE-2026-1", "Это", "報告", "cafe\u0301", "%20", "%0A", "T", "L", "P", "&LT", "&L", "&amp", "&amp;L", "%25", "&#37;", "%26",
 ]  # fmt: skip
 #: Every one is visible, so none can vanish in normalization.
 TIGHTER_OR_UNKNOWN = [
@@ -335,6 +387,69 @@ def test_property_a_statement_beside_a_marking_is_never_shareable(block: int) ->
                 assert not is_shareable(marking, EXTERNAL_AI), (seed, text)
 
 
+def encoded(rng: random.Random, letter: str) -> str:
+    """``letter`` escaped up to three times over, as nested ordinary tools do.
+
+    Each further pass escapes the ``&`` or ``%`` of the one before. Asserted to
+    decode back to the letter, so that no case is vacuous.
+    """
+    depth = rng.choice([0, 1, 1, 2, 2, 3])
+    token = letter
+    if depth:
+        code = ord(letter)
+        token = rng.choice([f"&#{code};", f"&#x{code:x};", f"%{code:02x}", f"%{code:02X}"])
+    for _ in range(depth - 1):
+        lead = {"&": ["&amp;", "&#38;", "&#x26;", "%26"], "%": ["%25", "&#37;", "&#x25;"]}[token[0]]
+        token = rng.choice(lead) + token[1:]
+    plain = token
+    for _ in range(depth):
+        plain = html.unescape(unquote(plain))
+    assert plain == letter, (token, plain)
+    return token
+
+
+#: Entities without a semicolon, whole or short of the letters that follow them.
+SWALLOWERS = ["", "&LT", "&GT", "&AMP", "&lt", "&amp", "&nbsp", "&quot", "&L", "&G", "&l", "&#38",
+              "&amp;", "&amp;L", "&amp;LT", "%26L", "%26amp", "%", "%2", "&", "&#", "&#x"]  # fmt: skip
+
+
+@pytest.mark.parametrize("block", range(10))
+def test_property_hidden_labels_are_found(block: int) -> None:
+    unjudged = total = 0
+    for seed in range(block, SEEDS, 10):
+        rng = random.Random(seed)
+        for _ in range(PER_SEED):
+            total += 1
+            label = "".join(encoded(rng, rng.choice([letter, letter.lower()])) for letter in "TLP")
+            tail = rng.choice([":RED", ":PINK", " members", "PINK", "2x", ":CLEAR or x", "&lt", ""])
+            before = rng.choice(SWALLOWERS)
+            # Residual limit (in the spec): a label glued to letters on both sides, as
+            # in "&lTLPPINK". No ordinary tool writes that, so it is not generated.
+            if tail[:1].isalnum() and before.endswith(("L", "G", "l", "x")):
+                before = ""
+            text = f"{rng.choice(['', 'see ', '<p>'])}{before}{label}{tail}"
+            # Found, not merely refused as too deep to judge; that must stay rare.
+            unjudged += feed_text._readings(text) is None
+            assert mentions(text) or feed_text._readings(text) is None, (seed, text)
+            for texts in ((text,), ("TLP:CLEAR", text)):
+                marking = feed_text.feed_item_marking("clear", *texts)
+                assert not is_shareable(marking, EXTERNAL_AI), (seed, texts)
+    assert unjudged <= total * 0.02, (unjudged, total)
+
+
+@pytest.mark.parametrize("block", range(10))
+def test_property_glued_labels_are_found(block: int) -> None:
+    for seed in range(block, SEEDS, 10):
+        rng = random.Random(seed)
+        for _ in range(PER_SEED):
+            glue = "".join(rng.choices("ABCXYZabcxyz0123456789_", k=rng.randint(1, 8)))
+            before = rng.choice(["", " ", "(", "/", "\n", "<b>", "é ", "#", "Это "])
+            text = f"{before}{rng.choice(['TLP', 'tlp', 'Tlp', f'T{ZWSP}LP', 'ＴＬＰ'])}{glue}"
+            assert mentions(text), (seed, text)
+            marking = feed_text.feed_item_marking("green", text, "An ordinary field")
+            assert not is_shareable(marking, EXTERNAL_AI), (seed, text)
+
+
 @pytest.mark.parametrize("block", range(10))
 def test_property_fields_with_a_tighter_marking_are_never_shareable(block: int) -> None:
     for seed in range(block, SEEDS, 10):
@@ -355,7 +470,7 @@ def test_property_fields_with_a_tighter_marking_are_never_shareable(block: int) 
 #: No TLP mention can be spelled with these, in any order.
 PLAIN_WORDS = [
     "red", "RED", "Amber", "strict", "green", "clear", "white", "traffic", "light", "lights", "Red Hat",
-    "unknown", "restricted", "tl", "lp", "help", "outlplay", "httplp", "tlpd", "xtlpx", "TIP", "2025",
+    "unknown", "restricted", "tl", "lp", "help", "outlplay", "httplp", "xtlpx", "TIP", "2025",
     "CVE-2026-1", "Это", "報告", "cafe\u0301", "<b>bold</b>", "<a href='https://x.example/red'>x</a>",
     "&amp;", "https://x.example/a%20b", "<!-- red -->", "/", "|", "or", "and", "(red)", "[CLEAR]",
 ]  # fmt: skip
@@ -410,7 +525,7 @@ def within(seconds: float, call: object, *args: object) -> object:
 @pytest.mark.parametrize(
     "unit",
     [
-        "<", "<b", "<!--", "<!-- -", "&amp;", "&#", "TLP ", "TLP:", "tlp:clear ", "tlp:clear/",
+        "<", "<b", "<!--", "<!-- -", "&amp;", "&#", "%25", "&ampamp;", "%26amp;", "&LT", "TLP ", "TLP:", "tlp:clear ", "tlp:clear/",
         "t l p ", "traffic light ", "(", "a b ", "\u200b", "<a x='", "T<b>LP</b>", "> <", "level ",
         "tlp:clear and or ", "and or ", "tlp:clear / x ",
         "tlp level ",

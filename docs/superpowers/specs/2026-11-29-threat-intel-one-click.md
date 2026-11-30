@@ -76,15 +76,27 @@ the writer (the whole text, before its cut). A marked or ambiguous answer is
 call stays accounted, and the writer's `ai.request` is recorded `failed`. The
 researcher skill tells the model not to write or discuss sharing markings.
 
-Each text is read as written and as rendered: with and without percent- and
-entity-decoding, with and without HTML tags and comments. In every reading
-compatibility forms, look-alike letters and combining marks are folded and
-default-ignorable characters dropped. Decoding can also hide text, so the
-undecoded reading always counts too.
+**Threat model.** The gate exists so that a marking written in an ordinary way, or
+mangled by ordinary processing, is not missed: HTML and feed escaping (double
+escaping included), percent-encoding, markup inside the label, copy-pasted spaces
+and invisible characters, common look-alikes, truncation, a marking in another
+field. It is not a defence against a feed author who hides their own marking on
+purpose: they can always find a spelling no scanner knows, and leaving the marking
+out would do the same. What such a feed may send is the administrator's `"tlp"`.
 
-**A mention** is `TLP` (also `TLPs`, `TLPv2`, `T.L.P.`), "traffic light protocol", or
-`TLP` running into a marking, whatever it is glued to. A text without a mention
-changes nothing. With one, there is a single **allowlist**:
+Each text is read in every form decoding can give it. Percent escapes and entities
+are decoded in any order until nothing changes, and every step is a reading, as is
+each without HTML tags and comments. Entities are decoded both as HTML does (where
+`&LT` without a semicolon eats the `T` of a following `TLP`) and only where no letter
+can be taken. So decoding can add a mention, never remove one. Text still changing
+after 6 rounds, or with more than 64 forms, is Unspecified even without a mention.
+In every reading compatibility forms, look-alike letters and combining marks are
+folded and default-ignorable characters dropped.
+
+**A mention** is a word that starts with `TLP`, whatever follows (so `TLPPINK`,
+`TLP2` and also `tlpd`); a word that ends with it; `TLP` running into a marking;
+"traffic light protocol"; or `T.L.P.` A text without a mention changes nothing. With
+one, there is a single **allowlist**:
 
 > The **whole field**, apart from surrounding white space, is `TLP` + (`:` with an
 > optional space on each side, one space, or `-`) + `CLEAR`, `WHITE` or `GREEN`;
@@ -106,14 +118,20 @@ This refuses much harmless text: "[TLP:CLEAR] Advisory", "TLP:CLEAR. Update now"
 "Red Hat" in an item that also has a `TLP:CLEAR` category. In practice an item that
 discusses its own marking is not sendable.
 
-**Residual limits.** A restriction that never mentions TLP ("RED only", "members
-only", "confidential") is not read: the feed's own marking governs. So is a mention
-no pattern recognises: other languages, images, misspellings ("TPL:RED"), letters
-separated by more than one character, look-alikes not in the table. An unknown
-marking word in *another* field than the statement ("TLP:CLEAR" as a category,
-"PINK" as the title) is ordinary text. "Near" is a fixed window, so a distant RED
-is Unspecified rather than RED; it is refused, but not hidden from API keys. Near a
-mention an unrelated "Red" (Red Hat) is taken as RED.
+**Residual limits**, not detected:
+
+- a restriction that never mentions TLP ("RED only", "members only", "confidential");
+- other languages, images, misspellings (`TPL:RED`), look-alikes not in the table;
+- letters separated by more than one character (`T  L  P`);
+- a label glued to letters on **both** sides with no known marking (`fooTLPPINK`, and
+  `&lTLPPINK`, where a partial entity supplies the letters);
+- an unknown marking word in *another* field than the statement ("TLP:CLEAR" as a
+  category, "PINK" as the title): ordinary text;
+- deliberate disguises in general, such as an entity that eats a letter combined
+  with other escapes that no single reading undoes.
+
+"Near" is a fixed window, so a distant RED is Unspecified rather than RED: refused,
+but not hidden from API keys. Near a mention an unrelated "Red" (Red Hat) is RED.
 
 **At send time** the marking is the tightest of the stored one, the text's, and
 the one the configuration gives the source now, so tightening a feed's `"tlp"`
