@@ -120,6 +120,9 @@ def test_forged_approval_is_refused(forge: Callable[[ApprovedOutbound], Any]) ->
         ("web_tools", True),
         ("web_tools", 0),
         ("web_tools", None),
+        ("nonce", "0" * 32),
+        ("nonce", None),
+        ("nonce", ""),
     ],
 )
 def test_the_seal_covers_every_field(field: str, value: Any) -> None:
@@ -174,6 +177,12 @@ def test_an_approval_cannot_be_given_web_tools() -> None:
 def with_web(approved: ApprovedOutbound) -> ApprovedOutbound:
     object.__setattr__(approved, "web_tools", True)
     return approved
+
+
+def test_equal_approvals_are_still_two_approvals() -> None:
+    first, second = mint_test_approval(), mint_test_approval()
+    assert first.nonce != second.nonce and first.seal != second.seal
+    assert first.nonce not in repr(first)
 
 
 def test_existing_checks_still_apply_to_sealed_approvals() -> None:

@@ -27,7 +27,7 @@ verified", or says nothing, the report says "not verified": never "not listed", 
 known exploitation" or "no public PoC". This includes the KEV, exploitation and PoC
 rows and the Bulletin Bar Assessment.
 
-Do not write a list of sources: the application adds it.
+Do not write a list of sources: the application records them beside the report.
 
 ## Defender-altitude rule
 

@@ -46,7 +46,7 @@ from cti.services.threat_intel.feed_config import (
     source_label,
     storable,
 )
-from cti.services.threat_intel.report_text import summary_from_markdown, with_sources
+from cti.services.threat_intel.report_text import summary_from_markdown
 from cti.services.tlp import hide_red_for, not_red_clause
 
 if TYPE_CHECKING:
@@ -443,6 +443,7 @@ async def _dispatch(
     request: audit.AiRequestAudit,
     *,
     action: AiAction,
+    auth: AuthSubject,
     approved: ApprovedOutbound,
     db_factory: gateway.SessionContextFactory,
 ) -> gateway.InferenceOutcome:
@@ -459,6 +460,7 @@ async def _dispatch(
             approved=approved,
             retry_of=None,
             before_dispatch=request.begin,
+            recheck=lambda session: outbound.recheck_feed_approval(session, auth, approved),
         )
     except gateway.GatewayRejectionError as exc:
         await request.not_attempted(db, exc.status_code, exc.error.category.value)
@@ -466,6 +468,12 @@ async def _dispatch(
     except gateway.PreDispatchTimeoutError as exc:
         await request.not_sent(db, exc.status_code, gateway.PRE_DISPATCH_TIMEOUT)
         raise
+    except outbound.OutboundApprovalError as exc:  # Changed since the approval.
+        await request.not_sent(db, 403, exc.category)
+        raise
+    except outbound.FeedItemNotFoundError:
+        await request.not_sent(db, 404, "not_found")
+        raise ThreatIntelError(404, "Feed item not found", "not_found") from None
     except BaseException:
         await request.finish_unexpected()
         raise
@@ -561,6 +569,7 @@ async def generate_report(
         db,
         request,
         action=AiAction.THREAT_RESEARCH,
+        auth=auth,
         approved=research_approval,
         db_factory=factory,
     )
@@ -578,6 +587,7 @@ async def generate_report(
         db,
         request,
         action=AiAction.REPORT_WRITE,
+        auth=auth,
         approved=writer_approval,
         db_factory=factory,
     )
@@ -593,7 +603,7 @@ async def generate_report(
             published_at=now,
             summary=summary_from_markdown(body),
             source_url=safe_source_url(item.link) if item else None,
-            content=with_sources(body, research.sources),
+            content=body,
             content_format=ContentFormat.MARKDOWN,
             is_ai_generated=True,
             ai_provider=writer_sel.provider.value,
@@ -605,5 +615,7 @@ async def generate_report(
         raise ThreatIntelError(
             502, "The model's report could not be saved.", "invalid_report"
         ) from None
-    report = await report_service.create_report(db, create, created_by_id=created_by_id)
+    report = await report_service.create_report(
+        db, create, created_by_id=created_by_id, ai_sources=research.sources
+    )
     return GenerateReportResult(report_id=report.id, item_id=item_id, title=report.title)

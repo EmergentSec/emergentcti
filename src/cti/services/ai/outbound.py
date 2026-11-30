@@ -288,6 +288,7 @@ def _seal_approval(
     web_tools: bool,
 ) -> ApprovedOutbound:
     refs = [[ref.type, ref.id] for ref in item_refs]
+    nonce = secrets.token_hex(16)
     return ApprovedOutbound(
         provider=provider,
         model=model,
@@ -295,7 +296,8 @@ def _seal_approval(
         content=content,
         item_refs=item_refs,
         web_tools=web_tools,
-        seal=_seal("approval", provider.value, model, digest, content, refs, web_tools),
+        nonce=nonce,
+        seal=_seal("approval", provider.value, model, digest, content, refs, web_tools, nonce),
     )
 
 
@@ -306,7 +308,7 @@ def approval_is_sealed(approved: object) -> bool:
     try:
         refs = [[ref.type, ref.id] for ref in approved.item_refs]
         # A str subclass could compare equal to anything.
-        texts = [approved.model, approved.digest, approved.content]
+        texts = [approved.model, approved.digest, approved.content, approved.nonce]
         texts.extend(text for ref in refs for text in ref)
         if type(approved.provider) is not AiProvider or any(type(t) is not str for t in texts):
             return False
@@ -321,6 +323,7 @@ def approval_is_sealed(approved: object) -> bool:
             approved.content,
             refs,
             approved.web_tools,
+            approved.nonce,
         )
     except (AttributeError, TypeError, ValueError):
         return False
@@ -921,9 +924,31 @@ def feed_research(
 
 
 def _content_fingerprint(content: str) -> str:
-    """Fingerprint of the single data block in a research prompt."""
-    block = content.rsplit("<<<BEGIN_UNTRUSTED_CTI_DATA_", 1)[1].split("\n", 2)[1]
+    """Fingerprint of the item: the first data block of either feed prompt."""
+    block = content.split("<<<BEGIN_UNTRUSTED_CTI_DATA_", 1)[1].split("\n", 2)[1]
     return hashlib.sha256(block.encode()).hexdigest()
+
+
+async def recheck_feed_approval(
+    db: AsyncSession, auth: AuthSubject, approved: ApprovedOutbound
+) -> None:
+    """The send-time checks of a feed approval again, against what is stored now.
+
+    For the gateway's ``recheck``: the item may be refetched, and its feed
+    reconfigured, after the approval. Raises what the approval would raise now.
+    The research a writer prompt carries cannot change, and it was checked with
+    the item this compares.
+    """
+    if not approval_is_sealed(approved):
+        raise SharingNotApprovedError
+    if len(approved.item_refs) != 1 or approved.item_refs[0].type != "feed_item":
+        raise SharingNotApprovedError
+    await _require_current_admin(db, auth)
+    payload = await _shareable_feed_payload(db, uuid.UUID(approved.item_refs[0].id))
+    if approved.web_tools and payload["tlp"] != marking_key(Tlp.CLEAR):
+        raise WebResearchRestrictedError
+    if not hmac.compare_digest(_fingerprint(payload), _content_fingerprint(approved.content)):
+        raise SharingNotApprovedError
 
 
 async def approve_feed_writer(

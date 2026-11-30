@@ -35,6 +35,7 @@ from cti.services import audit
 from cti.services.ai import gateway
 from cti.services.ai.base import INFERENCE_PROMPT, AdapterUsage
 from cti.services.audit import Actor
+from tests.approval_helpers import TEST_WEB
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
 N = 12
@@ -429,3 +430,132 @@ async def test_usage_report_bounds_breakdown_and_sums_exactly_on_postgresql(
     assert sum(row.requests for row in listed) == report.totals.requests
     assert f"{sum(Decimal(row.estimated_cost_usd) for row in listed):.6f}" == expected
     assert f"{sum(Decimal(row.committed_usd) for row in listed):.6f}" == expected
+
+
+class ReportAdapter:
+    """Answers both stages; counts what would have left."""
+
+    def __init__(self) -> None:
+        self.models: list[str] = []
+
+    def supports_web_research(self, _model: str) -> bool:
+        return True
+
+    async def complete(self, _key: str, model: str, *_: object, **__: object) -> AdapterUsage:
+        self.models.append(model)
+        return AdapterUsage(
+            1, 1, text="# Title\n\nText.", web=TEST_WEB if model == "gpt-research" else None
+        )
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+async def test_a_refetch_in_another_session_stops_the_send_on_postgresql(
+    pg_factory: Any, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A second connection commits a tighter marking after approval, before dispatch."""
+    from cti.models.ai import AiSettingsRecord
+    from cti.models.report import Report
+    from cti.models.threat_intel import ThreatIntelItem
+    from cti.models.user import User, UserRole
+    from cti.services.ai import outbound
+    from cti.services.threat_intel import pipeline
+
+    adapter = ReportAdapter()
+    monkeypatch.setattr(gateway, "get_adapter", lambda _provider: adapter)
+    monkeypatch.setattr(audit, "_session_factory", pg_factory)
+    item_id, user_id = uuid.uuid4(), uuid.uuid4()
+    async with pg_factory() as db:
+        db.add(User(id=user_id, username="pg-admin", password_hash="x", role=UserRole.admin))
+        db.add(
+            ThreatIntelItem(
+                id=item_id,
+                dedupe_key="pg",
+                source_name="NVD",
+                item_type="cve",
+                title="t",
+                description="d",
+                tlp="clear",
+            )
+        )
+        db.add(
+            AiSettingsRecord(
+                id=1,
+                research_provider=AiProvider.OPENAI,
+                research_model="gpt-research",
+                writer_provider=AiProvider.OPENAI,
+                writer_model="gpt-writer",
+            )
+        )
+        for model in ("gpt-research", "gpt-writer"):
+            db.add(
+                AiModelPricing(
+                    provider="openai",
+                    model=model,
+                    input_usd_per_mtok=Decimal("1"),
+                    output_usd_per_mtok=Decimal("1"),
+                )
+            )
+        await db.commit()
+
+    original = audit.AiRequestAudit.begin
+
+    async def begin(self: audit.AiRequestAudit) -> None:
+        await original(self)
+        if self.meta["operation"] == stage:
+            async with pg_factory() as other:
+                await other.execute(
+                    update(ThreatIntelItem).where(ThreatIntelItem.id == item_id).values(tlp="red")
+                )
+                await other.commit()
+
+    monkeypatch.setattr(audit.AiRequestAudit, "begin", begin)
+    async with pg_factory() as db:
+        user = await db.get(User, user_id)
+        with pytest.raises(outbound.SharingForbiddenError):
+            await pipeline.generate_report(
+                db,
+                user,
+                actor=audit.actor_from_auth(user),
+                item_id=item_id,
+                db_factory=pg_factory,
+            )
+    sent = [] if stage == "threat_research" else ["gpt-research"]
+    assert adapter.models == sent
+    async with pg_factory() as db:
+        assert await db.scalar(select(func.count(Report.id))) == 0
+        assert await db.scalar(select(func.count(AiUsageRecord.id))) == len(sent)
+        events = (
+            await db.scalars(select(AuditEvent).where(AuditEvent.action == "ai.request"))
+        ).all()
+        assert sorted(
+            (e.outcome, e.summary.get("error_code"))
+            for e in events
+            if e.summary["operation"] == stage
+        ) == [("failed", "sharing_forbidden"), ("initiated", None)]
+
+
+async def test_a_report_keeps_its_sources_on_postgresql(pg_factory: Any) -> None:
+    from cti.models.report import Report, ReportOrigin
+
+    def report(**values: Any) -> Report:
+        return Report(title="t", origin=ReportOrigin.INTERNAL, **values)
+
+    for sources in (None, [], ["https://a.example/?q=1"]):
+        async with pg_factory() as db:
+            row = report(is_ai_generated=True, ai_sources=sources)
+            db.add(row)
+            await db.commit()
+            column = Report.__table__.c.ai_sources
+            stored = (await db.execute(select(column).where(Report.__table__.c.id == row.id))).one()
+            assert stored[0] == sources
+            assert (
+                await db.scalar(select(column.is_(None)).where(Report.__table__.c.id == row.id))
+            ) is (sources is None)
+    for bad in (
+        {"is_ai_generated": False, "ai_sources": []},
+        {"is_ai_generated": True, "ai_sources": ["x"] * 21},
+    ):
+        async with pg_factory() as db:
+            db.add(report(**bad))
+            with pytest.raises(IntegrityError):
+                await db.commit()

@@ -59,6 +59,39 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+/** Recorded by the server from the research tools' results, never from the report's text. */
+function AiSources({ sources }: { sources: string[] }) {
+  return (
+    <div className="mt-3">
+      <p id="ai-sources-title" className="text-xs text-muted-foreground">
+        Sources retrieved during research
+      </p>
+      {sources.length === 0 ? (
+        <p className="text-sm">No page was opened or cited</p>
+      ) : (
+        <ul aria-labelledby="ai-sources-title" className="mt-1 space-y-1 text-sm">
+          {sources.map((url) => (
+            <li key={url} className="break-all">
+              {isSafeHttpUrl(url) ? (
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noopener noreferrer nofollow"
+                  className="text-primary underline-offset-2 hover:underline"
+                >
+                  {url}
+                </a>
+              ) : (
+                url
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 export default function ReportDetailPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
@@ -354,6 +387,7 @@ export default function ReportDetailPage() {
                   </dd>
                 </div>
               </dl>
+              {report.ai_sources && <AiSources sources={report.ai_sources} />}
             </div>
           )}
         </CardContent>

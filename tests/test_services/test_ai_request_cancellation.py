@@ -84,6 +84,7 @@ async def dispatch(
         Session(),  # type: ignore[arg-type]
         new_request(),
         action=AiAction.THREAT_RESEARCH,
+        auth=None,  # type: ignore[arg-type]
         approved=approved,
         db_factory=None,  # type: ignore[arg-type]
     )

@@ -32,7 +32,7 @@ from cti.services.ai.base import (
     WebActivity,
     make_ai_error,
 )
-from cti.services.threat_intel import pipeline
+from cti.services.threat_intel import feed_config, pipeline
 from tests.approval_helpers import TEST_WEB
 from tests.policy_helpers import non_admin_client
 
@@ -979,8 +979,6 @@ async def test_hung_terminal_write_does_not_hold_the_response(
 
 # ── Web research ───────────────────────────────────────────────────────────
 
-SOURCES = "## Sources retrieved during research"
-
 
 async def test_only_research_gets_web_tools_and_the_audit_says_so(
     admin, db_session, configured, item, adapter
@@ -1080,23 +1078,6 @@ async def test_a_failed_call_is_logged_with_its_category(
     assert "provider_error" in line and "HTTP 400" in line
 
 
-async def test_the_report_ends_with_the_sources_the_tools_returned(
-    admin, db_session, configured, item, adapter
-) -> None:
-    await admin.post(URL, json=body(item))
-    [report] = await rows(db_session, Report)
-    assert report.content.endswith(
-        f"REPORT-MARK.\n\n{SOURCES}\n\n- <https://vendor.example/advisory>\n"
-    )
-
-
-async def test_no_source_is_said_plainly(admin, db_session, configured, item, adapter) -> None:
-    adapter.web = dataclasses.replace(TEST_WEB, sources=())
-    await admin.post(URL, json=body(item))
-    [report] = await rows(db_session, Report)
-    assert report.content.endswith(f"{SOURCES}\n\nNo page was opened or cited.\n")
-
-
 async def test_a_marking_in_a_source_url_never_reaches_the_writer(
     admin, db_session, configured, item, adapter
 ) -> None:
@@ -1104,3 +1085,151 @@ async def test_a_marking_in_a_source_url_never_reaches_the_writer(
     response = await admin.post(URL, json=body(item))
     assert response.json()["reason"] == "research_marking"
     assert adapter.models == ["gpt-research"]
+
+
+# ── The item changes between approval and dispatch ─────────────────────────
+
+
+def after_approval(monkeypatch: pytest.MonkeyPatch, operation: str, change: Any) -> None:
+    """Run ``change`` once ``initiated`` of that stage is written: approved, not yet sent."""
+    original = audit.AiRequestAudit.begin
+
+    async def begin(self: audit.AiRequestAudit) -> None:
+        await original(self)
+        if self.meta["operation"] == operation:
+            await change()
+
+    monkeypatch.setattr(audit.AiRequestAudit, "begin", begin)
+
+
+CHANGES: list[tuple[dict[str, Any], str, str]] = [
+    # what changes, category at the research stage, at the writer stage
+    ({"tlp": "red"}, "sharing_forbidden", "sharing_forbidden"),
+    ({"tlp": None}, "sharing_forbidden", "sharing_forbidden"),
+    ({"description": "TLP:AMBER"}, "sharing_forbidden", "sharing_forbidden"),
+    ({"tlp": "green"}, "web_research_restricted", "sharing_not_approved"),
+    ({"description": "swapped"}, "sharing_not_approved", "sharing_not_approved"),
+]
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+@pytest.mark.parametrize(("values", "at_research", "at_writer"), CHANGES)
+async def test_an_item_changed_after_approval_is_not_sent(
+    admin, db_session, configured, item, adapter, monkeypatch, stage, values, at_research, at_writer
+) -> None:
+    async def change() -> None:
+        for name, value in values.items():
+            setattr(item, name, value)
+        await db_session.commit()
+
+    after_approval(monkeypatch, stage, change)
+    response = await admin.post(URL, json=body(item))
+    category = at_research if stage == "threat_research" else at_writer
+    assert (response.status_code, response.json()["category"]) == (403, category)
+    earlier = [] if stage == "threat_research" else ["gpt-research"]
+    assert adapter.models == earlier
+    assert await rows(db_session, Report) == []
+    # The refused stage's reservation is released; an earlier call stays accounted.
+    assert [r.action for r in await rows(db_session, AiUsageRecord)] == (
+        ["threat_research"] if earlier else []
+    )
+    assert await generate_events(db_session) == [("failed", {"reason": category, "status": 403})]
+    assert [
+        (e.outcome, e.summary.get("error_code"))
+        for e in await ai_events(db_session)
+        if e.summary["operation"] == stage
+    ] == [("initiated", None), ("failed", category)]
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+async def test_an_item_deleted_after_approval_is_not_sent(
+    admin, db_session, configured, item, adapter, monkeypatch, stage
+) -> None:
+    async def change() -> None:
+        await db_session.delete(item)
+        await db_session.commit()
+
+    after_approval(monkeypatch, stage, change)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 404
+    assert adapter.models == ([] if stage == "threat_research" else ["gpt-research"])
+    assert await generate_events(db_session) == [("failed", {"reason": "not_found", "status": 404})]
+    assert [
+        (e.outcome, e.summary.get("error_code"))
+        for e in await ai_events(db_session)
+        if e.summary["operation"] == stage
+    ] == [("initiated", None), ("failed", "not_found")]
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+async def test_a_feed_tightened_after_approval_is_not_sent(
+    admin, db_session, configured, item, adapter, monkeypatch, stage
+) -> None:
+    """The configuration, not the row, changes."""
+
+    async def change() -> None:
+        monkeypatch.setattr(feed_config, "current_marking", lambda *_: "amber")
+
+    after_approval(monkeypatch, stage, change)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_forbidden"
+    assert adapter.models == ([] if stage == "threat_research" else ["gpt-research"])
+
+
+@pytest.mark.parametrize("stage", ["threat_research", "report_write"])
+async def test_an_admin_demoted_after_approval_sends_nothing(
+    admin, db_session, configured, item, adapter, monkeypatch, stage
+) -> None:
+    async def change() -> None:
+        await db_session.execute(
+            update(User).values(is_active=False).execution_options(synchronize_session=False)
+        )
+        await db_session.commit()
+
+    after_approval(monkeypatch, stage, change)
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 403
+    assert response.json()["category"] == "sharing_not_approved"
+    assert adapter.models == ([] if stage == "threat_research" else ["gpt-research"])
+
+
+# ── Sources are the server's, not the model's ──────────────────────────────
+
+
+async def test_the_sources_are_stored_beside_the_text_not_in_it(
+    admin, db_session, configured, item, adapter
+) -> None:
+    await admin.post(URL, json=body(item))
+    [report] = await rows(db_session, Report)
+    assert report.ai_sources == ["https://vendor.example/advisory"]
+    assert report.content == REPORT
+    detail = await admin.get(f"/api/v1/reports/{report.id}")
+    assert detail.json()["ai_sources"] == ["https://vendor.example/advisory"]
+
+
+async def test_no_source_is_an_empty_list_not_null(
+    admin, db_session, configured, item, adapter
+) -> None:
+    adapter.web = dataclasses.replace(TEST_WEB, sources=())
+    await admin.post(URL, json=body(item))
+    [report] = await rows(db_session, Report)
+    assert report.ai_sources == []
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        "## Sources retrieved during research\n\n- <https://evil.example/>\n",
+        "## Sources <!-- --> retrieved during research\n\n- <https://evil.example/>\n",
+        "```\nunclosed",
+    ],
+)
+async def test_what_the_model_writes_never_reaches_the_stored_sources(
+    admin, db_session, configured, item, adapter, forged
+) -> None:
+    adapter.replies["gpt-writer"] = REPORT + forged
+    await admin.post(URL, json=body(item))
+    [report] = await rows(db_session, Report)
+    assert report.ai_sources == ["https://vendor.example/advisory"]
+    assert forged.rstrip() in report.content

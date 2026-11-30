@@ -45,6 +45,8 @@ class ApprovedOutbound:
     item_refs: tuple[OutboundRef, ...]
     #: Whether the provider may search the web for this call. Only feed research.
     web_tools: bool
+    #: Random, so each approval is its own and the gateway can spend it once.
+    nonce: str = field(repr=False)
     seal: str = field(repr=False)
 
 

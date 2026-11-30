@@ -18,6 +18,7 @@ from cti.services.confidence import recompute_effective_confidence
 
 if TYPE_CHECKING:
     import uuid
+    from collections.abc import Sequence
 
     from fastapi import UploadFile
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -135,11 +136,17 @@ async def create_report(
     data: ReportCreate,
     *,
     created_by_id: uuid.UUID | None,
+    ai_sources: Sequence[str] | None = None,
 ) -> Report:
+    """``ai_sources`` is server-recorded provenance: no request schema carries it."""
     values = data.model_dump()
     if values.get("tlp") is not None:
         values["tlp"] = values["tlp"].value
-    report = Report(**values, created_by_id=created_by_id)
+    report = Report(
+        **values,
+        created_by_id=created_by_id,
+        ai_sources=None if ai_sources is None else list(ai_sources),
+    )
     db.add(report)
     await db.flush()
     result = await get_report(db, report.id)
@@ -156,6 +163,10 @@ def _validate_merged_ai_provenance(report: Report, updates: dict[str, object]) -
     )
     if not is_ai_generated and any(value is not None for value in provenance):
         raise ReportValidationError("ai_* fields require is_ai_generated=true")
+    if not is_ai_generated and report.ai_sources is not None:
+        raise ReportValidationError(
+            "A report with recorded research sources stays marked as AI-generated"
+        )
 
 
 async def update_report(

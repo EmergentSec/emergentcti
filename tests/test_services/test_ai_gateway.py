@@ -7,6 +7,7 @@ adapter; nothing leaves the process.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 from contextlib import suppress
@@ -130,6 +131,10 @@ async def add_record(db: AsyncSession, **values: Any) -> AiUsageRecord:
     return record
 
 
+async def unchanged(_db: AsyncSession) -> None:
+    """A recheck that finds nothing changed."""
+
+
 async def run(**overrides: Any) -> gateway.InferenceOutcome:
     kwargs: dict[str, Any] = {
         "actor": ACTOR,
@@ -139,6 +144,7 @@ async def run(**overrides: Any) -> gateway.InferenceOutcome:
         "prompt": INFERENCE_PROMPT,
         "approved": None,
         "retry_of": None,
+        "recheck": unchanged,
     }
     kwargs.update(overrides)
     return await gateway.run_inference(gateway.independent_session, **kwargs)
@@ -688,9 +694,7 @@ def test_the_proxy_and_the_browser_outlast_both_calls() -> None:
     dispatch = COMPLETION_TIMEOUT_SECONDS + gateway.DISPATCH_GRACE_SECONDS
     assert dispatch > COMPLETION_TIMEOUT_SECONDS
     assert dispatch < gateway.STALE_RESERVATION_AFTER.total_seconds()
-    both = 2 * (
-        gateway.PRE_DISPATCH_SECONDS + dispatch + gateway.SETTLEMENT_MARGIN_SECONDS
-    )
+    both = 2 * (gateway.PRE_DISPATCH_SECONDS + dispatch + gateway.SETTLEMENT_MARGIN_SECONDS)
     assert both < int(proxy[1]) < int(browser[1]) / 1000
 
 
@@ -1177,7 +1181,13 @@ def web_message(**usage: Any) -> dict[str, Any]:
             {
                 "type": "web_search_tool_result",
                 "tool_use_id": "srvtoolu_1",
-                "content": [{"type": "web_search_result", "url": "https://a.example/"}],
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "url": "https://a.example/",
+                        "encrypted_content": "Eqg",
+                    }
+                ],
             },
             {"type": "text", "text": SENTINEL},
         ],
@@ -1320,3 +1330,128 @@ async def test_an_inference_test_stays_small_whatever_the_limit(
     (row,) = await records(db_session)
     assert row.reserved_usd == Decimal(sent_limit) / 1000
     assert gateway.default_policy().max_output_tokens == 16000
+
+
+# ── The last check before dispatch, and single use ─────────────────────────
+
+
+class ChangedError(Exception):
+    pass
+
+
+def content_call(**overrides: Any) -> dict[str, Any]:
+    return {
+        "action": AiAction.REPORT_WRITE,
+        "prompt": "approved content",
+        "approved": mint_test_approval(),
+        **overrides,
+    }
+
+
+async def test_the_recheck_runs_after_the_hook_with_its_own_session(
+    db_session: AsyncSession, configured: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    order: list[str] = []
+
+    async def hook() -> None:
+        order.append("hook")
+
+    async def recheck(db: AsyncSession) -> None:
+        assert db is not db_session
+        assert [r.status for r in await records(db)] == ["reserved"]
+        assert httpx_mock.get_requests() == []
+        order.append("recheck")
+
+    ok_response(httpx_mock)
+    outcome = await run(**content_call(before_dispatch=hook, recheck=recheck))
+    assert outcome.ok and order == ["hook", "recheck"]
+
+
+async def test_a_failed_recheck_sends_nothing_and_releases(
+    db_session: AsyncSession, configured: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+
+    async def recheck(_db: AsyncSession) -> None:
+        raise ChangedError
+
+    with pytest.raises(ChangedError):
+        await run(**content_call(recheck=recheck))
+    assert httpx_mock.get_requests() == []
+    assert await records(db_session) == []
+
+
+async def test_a_stuck_recheck_is_bounded_like_the_hook(
+    db_session: AsyncSession,
+    configured: None,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await set_price(db_session)
+    monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0.2)
+
+    async def recheck(_db: AsyncSession) -> None:
+        await asyncio.Event().wait()
+
+    with pytest.raises(gateway.PreDispatchTimeoutError):
+        await asyncio.wait_for(run(**content_call(recheck=recheck)), 10)
+    assert httpx_mock.get_requests() == []
+    assert await records(db_session) == []
+
+
+async def test_content_is_never_sent_without_a_recheck(
+    db_session: AsyncSession, configured: None, httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    with pytest.raises(gateway.GatewayRejectionError) as caught:
+        await run(**content_call(recheck=None))
+    assert caught.value.error.category == AiErrorCategory.SHARING_NOT_APPROVED
+    assert httpx_mock.get_requests() == []
+    assert await records(db_session) == []
+
+
+async def test_an_inference_test_needs_no_recheck(
+    db_session: AsyncSession, configured: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    ok_response(httpx_mock)
+    assert (await run(recheck=None)).ok
+
+
+async def test_an_approval_is_spent_by_its_first_use(
+    db_session: AsyncSession, configured: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    ok_response(httpx_mock)
+    approved = mint_test_approval()
+    assert (await run(**content_call(approved=approved))).ok
+    for same in (approved, copy.copy(approved)):
+        with pytest.raises(gateway.GatewayRejectionError) as caught:
+            await run(**content_call(approved=same))
+        assert caught.value.error.category == AiErrorCategory.SHARING_NOT_APPROVED
+    assert len(httpx_mock.get_requests()) == 1
+    assert len(await records(db_session)) == 1
+
+
+async def test_two_sends_at_once_cannot_share_an_approval(
+    db_session: AsyncSession, configured: None, httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    ok_response(httpx_mock)
+    call = content_call()
+    results = await asyncio.gather(run(**call), run(**call), return_exceptions=True)
+    assert [type(r) for r in results] == [
+        gateway.InferenceOutcome,
+        gateway.GatewayRejectionError,
+    ]
+
+
+async def test_the_same_content_can_be_approved_and_sent_again(
+    db_session: AsyncSession, configured: None, clock: list[datetime], httpx_mock: HTTPXMock
+) -> None:
+    await set_price(db_session)
+    ok_response(httpx_mock)
+    ok_response(httpx_mock)
+    for _ in range(2):
+        assert (await run(**content_call(approved=mint_test_approval()))).ok

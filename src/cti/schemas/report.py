@@ -150,6 +150,7 @@ class ReportDetail(ReportSummary):
     content: str | None
     content_format: ContentFormat
     ai_generated_at: datetime | None
+    ai_sources: list[str] | None
     created_by: str | None
     attachment: ReportAttachment | None
     observables: list[LinkedObservable]

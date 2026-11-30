@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import ReportDetailPage from './ReportDetailPage'
 
@@ -69,6 +69,7 @@ const AI_REPORT = {
   content: 'Body',
   content_format: 'markdown' as const,
   ai_generated_at: null,
+  ai_sources: null as string[] | null,
   created_by: 'admin',
   attachment: null,
   observables: [],
@@ -111,6 +112,61 @@ describe('ReportDetailPage', () => {
 
     expect(screen.getByText('AI-generated')).toBeTruthy()
     expect(screen.getAllByText('Unknown').length).toBeGreaterThanOrEqual(2)
+  })
+
+  describe('recorded research sources', () => {
+    const show = (overrides: object) => {
+      mockUseReport.mockReturnValue({ data: { ...AI_REPORT, ...overrides }, isLoading: false, error: null })
+      renderPage()
+    }
+    const TITLE = 'Sources retrieved during research'
+
+    it('are linked in the AI provenance card', () => {
+      show({ ai_sources: ['https://vendor.example/a?b=c', 'http://plain.example/'] })
+      const list = screen.getByRole('list', { name: TITLE })
+      const links = within(list).getAllByRole('link') as HTMLAnchorElement[]
+      expect(links.map((a) => a.getAttribute('href'))).toEqual([
+        'https://vendor.example/a?b=c',
+        'http://plain.example/',
+      ])
+      for (const link of links) {
+        expect(link.target).toBe('_blank')
+        expect(link.rel).toBe('noopener noreferrer nofollow')
+      }
+    })
+
+    it('are text, not a link, when the URL is not http(s)', () => {
+      show({ ai_sources: ['javascript:alert(1)', 'not a url'] })
+      const list = screen.getByRole('list', { name: TITLE })
+      expect(within(list).queryByRole('link')).toBeNull()
+      expect(list.textContent).toContain('javascript:alert(1)')
+    })
+
+    it('say plainly that there were none', () => {
+      show({ ai_sources: [] })
+      expect(screen.getByText(TITLE)).toBeTruthy()
+      expect(screen.getByText('No page was opened or cited')).toBeTruthy()
+    })
+
+    it('are absent when not recorded, whatever the content says', () => {
+      show({ ai_sources: null, content: `## ${TITLE}\n\n- <https://evil.example/>` })
+      expect(screen.queryByRole('list', { name: TITLE })).toBeNull()
+      expect(screen.queryByText('No page was opened or cited')).toBeNull()
+    })
+
+    it('are not shown when an older API leaves the field out', () => {
+      show({ ai_sources: undefined })
+      expect(screen.queryByText(TITLE)).toBeNull()
+    })
+
+    it('do not mix with a forged section in the content', () => {
+      show({
+        ai_sources: ['https://vendor.example/'],
+        content: `## Sources <!-- --> retrieved during research\n\n- <https://evil.example/>`,
+      })
+      const list = screen.getByRole('list', { name: TITLE })
+      expect(list.textContent).toBe('https://vendor.example/')
+    })
   })
 
   it('hides admin controls for analysts', () => {

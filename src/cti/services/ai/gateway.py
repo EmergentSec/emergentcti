@@ -26,8 +26,8 @@ Every billable provider call goes through :func:`run_inference`, which:
    ``succeeded``/``yes``, because it was billed.
 
 If anything fails after admission but before the request is sent (the
-``before_dispatch`` audit hook, decrypting the key, the time limit), the reservation is deleted
-through the same ``status = 'reserved'`` guard: a request that never left is
+``before_dispatch`` audit hook, decrypting the key, ``recheck``, the time limit), the
+reservation is deleted through the same ``status = 'reserved'`` guard: a request that never left is
 never recorded.
 
 Usage records hold metadata only: never the prompt, the response, a provider
@@ -95,6 +95,7 @@ if TYPE_CHECKING:
 
     SessionContextFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
     BeforeDispatch = Callable[[], Awaitable[None]]
+    Recheck = Callable[[AsyncSession], Awaitable[None]]
 
 logger = logging.getLogger(__name__)
 
@@ -492,6 +493,17 @@ def require_approval(
         raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
 
 
+#: Nonces of the approvals already used in this process (see the seals).
+_spent: set[str] = set()
+
+
+def _spend(approved: ApprovedOutbound) -> None:
+    """An approval authorizes one send. No await: two callers cannot both pass."""
+    if approved.nonce in _spent:
+        raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
+    _spent.add(approved.nonce)
+
+
 # ── Admission, release, reconcile ──────────────────────────────────────────
 
 
@@ -600,6 +612,18 @@ async def _still_reserved(db_factory: SessionContextFactory, record_id: uuid.UUI
         )
         await db.commit()
     return bool(status == UsageStatus.RESERVED.value)
+
+
+async def _run_recheck(db_factory: SessionContextFactory, recheck: Recheck) -> None:
+    failure: Exception | None = None
+    async with db_factory() as db:
+        try:
+            await recheck(db)
+        except Exception as exc:
+            failure = exc
+        await db.commit()  # It only reads: this ends its transaction either way.
+    if failure is not None:
+        raise failure
 
 
 async def _release(db_factory: SessionContextFactory, record_id: uuid.UUID) -> None:
@@ -741,6 +765,7 @@ async def run_inference(
     retry_of: uuid.UUID | None,
     adapter: AiProviderAdapter | None = None,
     before_dispatch: BeforeDispatch | None = None,
+    recheck: Recheck | None = None,
 ) -> InferenceOutcome:
     """Admit, dispatch once, reconcile once. See the module docstring.
 
@@ -752,6 +777,11 @@ async def run_inference(
     returned within :data:`PRE_DISPATCH_SECONDS` of admission. It is cancelled
     then, so a hook whose write must not be lost has to finish that on its own.
 
+    ``recheck`` is the last thing awaited before dispatch, within the same limit and
+    in a session of its own. It re-reads what the approval was based on and raises
+    if that changed: the reservation is released, nothing is sent and its exception
+    propagates. Content is never sent without one.
+
     Raises :class:`GatewayRejectionError` when refused before dispatch.
     """
     require_approval(action, provider, model, prompt, approved)
@@ -760,6 +790,10 @@ async def run_inference(
     if web_tools and not provider_adapter.supports_web_research(model):
         raise GatewayRejectionError(409, AiErrorCategory.WEB_RESEARCH_UNSUPPORTED)
     web_search_usd = _web_search_usd(action, provider)
+    if approved is not None and action != AiAction.INFERENCE_TEST:
+        if recheck is None:
+            raise GatewayRejectionError(403, AiErrorCategory.SHARING_NOT_APPROVED)
+        _spend(approved)
     admitted = await _admit(
         db_factory,
         actor=actor,
@@ -782,6 +816,8 @@ async def run_inference(
                 await before_dispatch()
             api_key = _decrypt_api_key(admitted.credentials_encrypted)
             held = await _still_reserved(db_factory, record_id)
+            if recheck is not None and held:
+                await _run_recheck(db_factory, recheck)
         # No await from here to the provider call. ``expired`` also covers a hook
         # that swallowed the cancellation. Staleness is judged by the wall clock.
         if (

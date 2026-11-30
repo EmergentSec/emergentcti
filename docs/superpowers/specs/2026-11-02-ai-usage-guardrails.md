@@ -105,7 +105,9 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    terminal event (`failed` / `pre_dispatch_timeout`) is then written when it does. The caller waits at
    most 5 seconds for the release. If the database is what is stuck, the release continues in the
    background; failing that, the never-dispatched reservation goes stale and counts as spend.
-   Cancellation in this phase also releases and sends nothing.
+   Cancellation in this phase also releases and sends nothing. Last in this phase, for content-bearing
+   actions, comes the caller's `recheck` in a session of its own (#44): without one the request is
+   refused, and if it raises, the reservation is released and nothing is sent.
 3. **Dispatch** outside any DB transaction. Adapters' `inference_test` (and a new generic
    `complete(api_key, model, prompt, max_output_tokens) -> AdapterUsage`) return
    `AdapterUsage(input_tokens: int | None, output_tokens: int | None, truncated: bool = False)`
@@ -131,7 +133,8 @@ One entry point: `async def run_inference(db_factory, *, actor, action, provider
    `internal_error`. Reconcile exactly once per record (guard on `status = 'reserved'` in the
    UPDATE).
 5. Content-bearing actions (anything other than `inference_test`) **require**
-   `approved: ApprovedOutbound`, whose provider and model must equal the request's. Otherwise
+   `approved: ApprovedOutbound`, whose provider and model must equal the request's, unused so far in this
+   process. Otherwise
    raise `sharing_not_approved` (HTTP 403). `inference_test` sends only the fixed
    `INFERENCE_PROMPT`.
 

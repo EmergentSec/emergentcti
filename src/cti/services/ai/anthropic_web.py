@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from cti.services.ai.base import WebActivity, parse_token_count
-from cti.services.ai.feed_text import safe_http_url
+from cti.services.ai.feed_text import safe_http_url, strip_invisible
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -29,6 +29,8 @@ WEB_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 MAX_SOURCES = 20
+#: Ours, not the provider's: a fetch reported as done without a page or a usable URL.
+NO_CONTENT = "no_content"
 
 _SEARCH_RESULT = "web_search_tool_result"
 _FETCH_RESULT = "web_fetch_tool_result"
@@ -53,9 +55,9 @@ _ERROR_CODES = frozenset(
 
 
 def source_url(value: object) -> str | None:
-    """A credential-free http(s) URL that cannot end a CommonMark autolink."""
+    """A credential-free http(s) URL, printable and safe beside any markup."""
     url = safe_http_url(value)
-    if url is None or "<" in url or ">" in url:
+    if url is None or "<" in url or ">" in url or not url.isprintable():
         return None
     return url
 
@@ -63,6 +65,30 @@ def source_url(value: object) -> str | None:
 def _error_code(content: object) -> str:
     code = content.get("error_code") if isinstance(content, dict) else None
     return code if isinstance(code, str) and code in _ERROR_CODES else "other"
+
+
+def _has_text(value: object) -> bool:
+    return isinstance(value, str) and any(c.isalnum() for c in strip_invisible(value))
+
+
+def _has_page(result: dict[str, object]) -> bool:
+    """Whether a fetch result holds the documented page: text, or a PDF's data."""
+    document = result.get("content")
+    source = document.get("source") if isinstance(document, dict) else None
+    if not isinstance(document, dict) or not isinstance(source, dict):
+        return False
+    kind, media = source.get("type"), source.get("media_type")
+    documented = kind == "text" or (kind == "base64" and media == "application/pdf")
+    return document.get("type") == "document" and documented and _has_text(source.get("data"))
+
+
+def _hit_urls(results: list[object]) -> set[str]:
+    """Search hits the model could read: a usable URL and ``encrypted_content``.
+
+    ``title`` and ``page_age`` are labels, so a hit without them still counts.
+    """
+    readable = [r for r in results if isinstance(r, dict) and _has_text(r.get("encrypted_content"))]
+    return set(_urls(readable, "web_search_result"))
 
 
 def _urls(items: object, kind: str) -> Iterable[str]:
@@ -101,16 +127,20 @@ def read_web_answer(payload: dict[str, object]) -> tuple[str | None, WebActivity
                 errors.append(_error_code(result))
                 continue
             searches += 1
-            found = set(_urls(result, "web_search_result"))
+            found = _hit_urls(result)
             retrieved = retrieved or bool(found)
             hits |= found
         elif kind == _FETCH_RESULT:
             if not isinstance(result, dict) or result.get("type") != "web_fetch_result":
                 errors.append(_error_code(result))
                 continue
+            url = source_url(result.get("url"))
+            if url is None or not _has_page(result):
+                errors.append(NO_CONTENT)
+                continue
             fetches += 1
-            fetched.extend(_urls([result], "web_fetch_result"))
-            retrieved = retrieved or bool(fetched)
+            fetched.append(url)
+            retrieved = True
     answer = [
         block
         for block in blocks[last_tool:]

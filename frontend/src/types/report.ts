@@ -39,6 +39,8 @@ export interface LinkedObservable {
 }
 
 export interface ReportDetail extends ReportSummary {
+  /** Pages the research tools returned; null when not recorded. Server-written only. */
+  ai_sources: string[] | null
   source_url: string | null
   content: string | null
   content_format: ContentFormat

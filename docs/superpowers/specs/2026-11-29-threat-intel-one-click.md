@@ -178,6 +178,25 @@ similar in `src`, `scripts` and `alembic`. **Limit:** Python has no private stat
 together these stop mistakes and shortcuts, not a module written to defeat them.
 Tests mint through `tests/approval_helpers.py` only.
 
+An approval also carries a random nonce, and the gateway accepts each one once: a second send with it, or with
+a copy, is `sharing_not_approved` before admission. Two clicks on one item are two approvals. Spent nonces are
+kept in memory for the life of the process that made the seal.
+
+### Last check before dispatch
+
+An item can be refetched, and its feed reconfigured, after its approval. The gateway therefore takes a
+`recheck` (a generic hook: content is never sent without one) and awaits it last, after admission, the audit
+write and the reservation check, in a session of its own and within the 20 s limit. `recheck_feed_approval`
+repeats the approval's checks: still an active admin, the item exists, its marking with the current
+configuration, CLEAR when web tools are on, and an unchanged fingerprint. If one fails, nothing is sent, the
+reservation is released, `ai.request` ends `initiated`, then `failed`, and the response is what the approval
+would have given (403 with the category, or 404).
+
+**Remaining window.** The row is read without a lock. A change committed after that read is not seen: while the
+configuration is read and the text scanned (up to 100,000 characters), the session is closed and the request
+is being sent. What the provider already received cannot be recalled. The configuration file is read after
+the row, so its window is shorter.
+
 Each builds the whole prompt itself. Packaged skill instructions and the date come
 first, then the untrusted preface, then the data in nonce-delimited blocks. Source
 text has control, format and default-ignorable characters removed (variation
@@ -225,6 +244,7 @@ Each failed attempt also records exactly one `threat_intel.generate_report`
 | Refusal | Status | `generate_report` reason | `ai.request` of that stage |
 |---|---|---|---|
 | TLP, approval, GREEN for web research | 403 | category | one `failed` |
+| the same, or item deleted, found by the last check | 403, or 404 `not_found` | category | `initiated`, then `failed` |
 | unknown item | 404 | `not_found` | one `failed` |
 | role not configured | 409 | `not_configured` | none (no provider chosen) |
 | provider not configured, unpriced, no web search | 409 | category | one `failed` |
@@ -287,7 +307,10 @@ stays `2023-06-01` (not verified live with these tools).
 result. Otherwise 502, nothing saved, call stays accounted: `max_tokens` → `output_truncated` as now;
 `pause_turn` → `research_incomplete`; `refusal` → `model_refused`; any other → `provider_error`; no
 search, only errors (a 200 whose `content` is an error object), or only empty lists →
-`research_not_performed`. Refusing beats marking: a report that says "researched" is what went wrong.
+`research_not_performed`. A fetch counts only with a usable URL and the documented document block holding
+text or a PDF's data; otherwise it is logged as `no_content`. A search hit counts only with a usable URL and
+non-empty `encrypted_content`, which is what the model reads; `title` and `page_age` are labels and may be
+missing. Refusing beats marking: a report that says "researched" is what went wrong.
 Some failed searches are fine if one succeeded. No continuation: one approval is one request, and 8
 tool uses stay under the 10-iteration loop limit [SR] in the usual case. The writer gets the same
 `stop_reason` check on Anthropic. A failed or refused call is logged with its category, HTTP status,
@@ -329,13 +352,14 @@ marking, so no report was made. Generating again may work."
 counted from result blocks). Never queries, URLs or text.
 
 **Sources.** Taken from result blocks (fetched pages, and cited search results), http(s) only, redacted,
-deduplicated, at most 20, part of the TLP scan. They go to the writer as data and, after its answer, the
-server appends `## Sources retrieved during research` with CommonMark autolinks (no page titles). A URL
-with white space, `<`, `>`, or a control or hidden character is dropped. With none to list, the section
-says no page was opened or cited. A heading in the answer that copies the section's name is renamed. If
-the answer may leave a fence or raw HTML block open, which would hide what follows, the list comes first
-(after the frontmatter); that reading is a scanner, not a Markdown parser, so a disguise it misreads is a
-residual risk. URLs in the body remain model-written and are not verified.
+printable, deduplicated, at most 20, part of the TLP scan. A URL with `<` or `>` is dropped. They go to the writer as data. The report keeps them in `ai_sources`
+(migration 015; a JSON list of at most 20 strings, `[]` when nothing was opened or cited, NULL for every other
+report), so nothing the model writes can imitate or hide them. Only the pipeline writes it: no request schema has
+the field, so create and update ignore it like any unknown field, and an edit of the content leaves it alone. A
+report that has it cannot be marked as not AI-generated (422; the check constraint says the same). It is
+returned in `ReportDetail` only, under the report's own visibility (API keys do not see RED reports), and shown in
+the "AI provenance" card. URLs in the body remain model-written and are not verified. Reports saved before 015
+keep the section in their text, and it has no special meaning.
 
 **Summary.** The first paragraph of the Executive Summary on one line, Markdown kept, at most 2,000
 characters, cut at a word with an ellipsis and never inside an unclosed `**` or backtick.

@@ -161,7 +161,7 @@ class WebActivity:
     #: Whether anything usable came back.
     retrieved: bool
     tool_errors: tuple[str, ...]
-    #: Fetched pages, then cited search results. Every URL is safe in an autolink.
+    #: Fetched pages, then cited search results: checked http(s) URLs.
     sources: tuple[str, ...]
     #: Provider-reported; ``None`` means it did not say.
     billed_searches: int | None

@@ -13,6 +13,7 @@ import pytest
 
 from cti.schemas.ai import AiErrorCategory
 from cti.services.ai.anthropic import EFFORT_MODELS, WEB_MODELS, AnthropicAdapter
+from cti.services.ai.anthropic_web import source_url
 from cti.services.ai.base import AdapterUsage, AiAdapterError, CompletionOptions
 from cti.services.ai.openai import OpenAiAdapter
 from cti.services.ai.openrouter import OpenRouterAdapter
@@ -421,3 +422,112 @@ async def test_another_400_stays_a_provider_error(httpx_mock: HTTPXMock) -> None
     with pytest.raises(AiAdapterError) as caught:
         await AnthropicAdapter().complete(KEY, MODEL, "p", 10, options=RESEARCH)
     assert caught.value.error.category == AiErrorCategory.PROVIDER_ERROR
+
+
+# ── A result needs content, not only a URL ─────────────────────────────────
+
+
+def document(**source: Any) -> dict[str, Any]:
+    block = fetched()
+    block["content"]["content"] = {"type": "document", "source": source}
+    return block
+
+
+def page(content: Any) -> dict[str, Any]:
+    block = fetched()
+    block["content"]["content"] = content
+    return block
+
+
+TEXT = {"type": "text", "media_type": "text/plain"}
+PDF = {"type": "base64", "media_type": "application/pdf"}
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        page(None),
+        page("PAGE-TEXT"),
+        page([]),
+        page({}),
+        page({"type": "document"}),
+        page({"type": "document", "source": None}),
+        page({"type": "document", "source": "PAGE-TEXT"}),
+        page({"type": "image", "source": {**TEXT, "data": "x"}}),
+        document(**TEXT),
+        document(**TEXT, data=None),
+        document(**TEXT, data=7),
+        document(**TEXT, data=""),
+        document(**TEXT, data=" \n\u200b\u00a0"),
+        document(**PDF, data=""),
+        document(**PDF, data="===="),
+        document(type="base64", media_type="image/png", data="JVBERi0xLjQK"),
+        document(type="url", media_type="text/plain", data="x"),
+        document(type=["text"], media_type="text/plain", data="x"),
+    ],
+)
+async def test_a_fetch_without_page_content_is_not_retrieved(
+    httpx_mock: HTTPXMock, block: dict[str, Any]
+) -> None:
+    usage = await research(httpx_mock, message(FETCH, block, text("x")))
+    assert usage.incomplete == AiErrorCategory.RESEARCH_NOT_PERFORMED
+    assert usage.web is not None
+    assert (usage.web.fetches, usage.web.sources) == (0, ())
+    assert usage.web.tool_errors == ("no_content",)
+
+
+async def test_a_fetched_pdf_counts(httpx_mock: HTTPXMock) -> None:
+    block = document(**PDF, data="JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmo")
+    usage = await research(httpx_mock, message(FETCH, block, text("x")))
+    assert usage.incomplete is None
+    assert usage.web is not None and usage.web.fetches == 1
+
+
+async def test_a_page_with_an_unusable_url_does_not_count(httpx_mock: HTTPXMock) -> None:
+    usage = await research(httpx_mock, message(FETCH, fetched("ftp://x.example/"), text("x")))
+    assert usage.incomplete == AiErrorCategory.RESEARCH_NOT_PERFORMED
+    assert usage.web is not None and usage.web.tool_errors == ("no_content",)
+
+
+async def test_an_empty_fetch_does_not_borrow_from_an_earlier_one(httpx_mock: HTTPXMock) -> None:
+    empty = document(**TEXT, data="")
+    usage = await research(httpx_mock, message(FETCH, fetched(), FETCH, empty, text("x")))
+    assert usage.incomplete is None
+    assert usage.web is not None
+    assert (usage.web.fetches, usage.web.tool_errors) == (1, ("no_content",))
+    assert usage.web.sources == ("https://vendor.example/advisory",)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"encrypted_content": None},
+        {"encrypted_content": ""},
+        {"encrypted_content": 7},
+        {"url": "ftp://a.example/"},
+        {"url": None},
+        {"type": "other"},
+    ],
+)
+async def test_a_search_hit_needs_a_url_and_content(
+    httpx_mock: HTTPXMock, change: dict[str, Any]
+) -> None:
+    block = result("https://a.example/")
+    block["content"][0].update(change)
+    usage = await research(httpx_mock, message(SEARCH, block, cited("x", "https://a.example/")))
+    assert usage.incomplete == AiErrorCategory.RESEARCH_NOT_PERFORMED
+    assert usage.web is not None
+    assert (usage.web.searches, usage.web.sources) == (1, ())
+
+
+@pytest.mark.parametrize("field", ["title", "page_age"])
+async def test_a_search_hit_does_not_need_its_labels(httpx_mock: HTTPXMock, field: str) -> None:
+    block = result("https://a.example/")
+    block["content"][0][field] = None
+    usage = await research(httpx_mock, message(SEARCH, block, text("x")))
+    assert usage.incomplete is None
+
+
+@pytest.mark.parametrize("url", ["https://x.example/\ud800", "https://x.example/\x7f"])
+async def test_a_source_is_storable(httpx_mock: HTTPXMock, url: str) -> None:
+    assert source_url(url) is None

@@ -137,6 +137,7 @@ def report_to_detail(
         content=report.content,
         content_format=report.content_format,
         ai_generated_at=report.ai_generated_at,
+        ai_sources=report.ai_sources,
         created_by=report.created_by.username if report.created_by is not None else None,
         attachment=(
             ReportAttachmentSchema.model_validate(report.attachment)
