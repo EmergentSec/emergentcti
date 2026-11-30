@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -9,6 +11,9 @@ import httpx
 from cti.schemas.ai import AiError, AiErrorCategory, AiModel
 
 REQUEST_TIMEOUT_SECONDS = 10.0
+#: Longer timeout for research / report-writing completions.
+#: 16,000 output tokens, the default limit, took about 239 s at the observed rate.
+COMPLETION_TIMEOUT_SECONDS = 300.0
 INFERENCE_PROMPT = "Reply with the single word: OK"
 #: Max output tokens sent by a direct ``inference_test`` call. The gateway always
 #: passes the usage policy's ``max_output_tokens`` instead.
@@ -39,7 +44,7 @@ _ERROR_MESSAGES: dict[AiErrorCategory, str] = {
         "The local AI request rate limit was reached. Try again in a minute."
     ),
     AiErrorCategory.MODEL_BLOCKED_UNPRICED: (
-        "This model has no pricing and the usage policy blocks unpriced models."
+        "This model has no known price and the usage policy blocks unpriced models."
     ),
     AiErrorCategory.SHARING_FORBIDDEN: (
         "Sharing this content with an external AI provider is not allowed."
@@ -47,6 +52,23 @@ _ERROR_MESSAGES: dict[AiErrorCategory, str] = {
     AiErrorCategory.SHARING_NOT_APPROVED: (
         "The content to send was not approved for this provider and model."
     ),
+    AiErrorCategory.WEB_RESEARCH_UNSUPPORTED: (
+        "The research model cannot search the web, so nothing was sent offline. Choose an "
+        "Anthropic model with web search, such as claude-sonnet-5, as the research model, and "
+        "allow web search and web fetch for the organisation in the Claude Console."
+    ),
+    AiErrorCategory.WEB_RESEARCH_RESTRICTED: (
+        "This item is TLP:GREEN. Web research sends queries and page requests derived from it "
+        "to a search service and to websites outside its community, so only TLP:CLEAR items "
+        "can be researched."
+    ),
+    AiErrorCategory.RESEARCH_NOT_PERFORMED: (
+        "The research model retrieved nothing from the web, so no report was saved."
+    ),
+    AiErrorCategory.RESEARCH_INCOMPLETE: (
+        "The provider paused the research before it was finished, so no report was saved."
+    ),
+    AiErrorCategory.MODEL_REFUSED: "The model declined this request, so no report was saved.",
 }
 
 
@@ -77,6 +99,14 @@ def category_for_http_status(
     if status_code == 429:
         return AiErrorCategory.RATE_LIMITED
     return AiErrorCategory.PROVIDER_ERROR
+
+
+#: The documentation describes this 400 but does not quote its text.
+_TOOL_DISABLED = re.compile(r"web[ _](?:search|fetch)\b.{0,60}\bnot enabled", re.I | re.S)
+
+
+def _web_tool_disabled(response: httpx.Response) -> bool:
+    return response.status_code == 400 and bool(_TOOL_DISABLED.search(response.text[:8192]))
 
 
 def _response_mentions_quota(response: httpx.Response) -> bool:
@@ -111,14 +141,61 @@ class AiAdapterError(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class CompletionOptions:
+    """What a content-bearing call may use beyond the prompt.
+
+    Only the gateway sets ``web_tools``, from a sealed approval.
+    """
+
+    web_tools: bool = False
+    #: Sent only to models documented to accept it.
+    effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WebActivity:
+    """What the provider's web tools did: counts, codes and URLs, never text."""
+
+    #: Searches and fetches that returned a result (a search's may be empty).
+    searches: int
+    fetches: int
+    #: Whether anything usable came back.
+    retrieved: bool
+    tool_errors: tuple[str, ...]
+    #: Fetched pages, then cited search results: checked http(s) URLs.
+    sources: tuple[str, ...]
+    #: Provider-reported; ``None`` means it did not say.
+    billed_searches: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class AdapterUsage:
-    """Provider-reported token usage. ``None`` means the provider did not say."""
+    """Provider-reported token usage. ``None`` means the provider did not say.
+
+    ``text`` is the completion body when the adapter extracted one. Inference
+    tests may leave it ``None``; the gateway never persists it.
+
+    ``truncated`` is True only when the provider reported that generation stopped
+    at a length limit (output tokens or context window). False does not mean the
+    text is complete: it does not cover a content filter (``content_filter``), a
+    refusal, a paused turn, tool calls, a provider error mid-generation, or a
+    missing or unrecognized stop signal. ``incomplete`` covers those where the
+    adapter reads them (Anthropic, for calls with :class:`CompletionOptions`).
+    """
 
     input_tokens: int | None
     output_tokens: int | None
+    text: str | None = None
+    truncated: bool = False
+    incomplete: AiErrorCategory | None = None
+    #: A known stop reason or "other"; never provider free text.
+    stop_reason: str | None = None
+    web: WebActivity | None = None
+    #: What reported cache writes cost beyond input, in input-token equivalents.
+    cache_write_extra: Decimal = Decimal(0)
 
 
-def _token_count(value: object) -> int | None:
+def parse_token_count(value: object) -> int | None:
     # bool is an int subclass; a float, string or negative number is garbage.
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -133,17 +210,21 @@ def parse_usage(payload: object, input_field: str, output_field: str) -> Adapter
     if not isinstance(usage, dict):
         return AdapterUsage(input_tokens=None, output_tokens=None)
     return AdapterUsage(
-        input_tokens=_token_count(usage.get(input_field)),
-        output_tokens=_token_count(usage.get(output_field)),
+        input_tokens=parse_token_count(usage.get(input_field)),
+        output_tokens=parse_token_count(usage.get(output_field)),
     )
 
 
 def _raise_for_provider_status(response: httpx.Response) -> None:
     if 200 <= response.status_code < 300:
         return
-    category = category_for_http_status(
-        response.status_code,
-        quota_or_billing_error=_response_mentions_quota(response),
+    category = (
+        AiErrorCategory.WEB_RESEARCH_UNSUPPORTED
+        if _web_tool_disabled(response)
+        else category_for_http_status(
+            response.status_code,
+            quota_or_billing_error=_response_mentions_quota(response),
+        )
     )
     raise AiAdapterError(
         make_ai_error(category, status_code=response.status_code),
@@ -166,6 +247,22 @@ class AiProviderAdapter(ABC):
     #: providers that deprecate ``max_tokens`` override this.
     _MAX_TOKENS_FIELD: str = "max_tokens"
 
+    def _is_truncated(self, payload: dict[str, object]) -> bool:
+        """Read the OpenAI-style finish signal; Anthropic overrides this."""
+        choices = payload.get("choices")
+        return (
+            isinstance(choices, list)
+            and bool(choices)
+            and isinstance(choices[0], dict)
+            and choices[0].get("finish_reason") == "length"
+        )
+
+    def _read_usage(
+        self, payload: dict[str, object], input_field: str, output_field: str
+    ) -> AdapterUsage:
+        """Billed token counts; xAI overrides this."""
+        return parse_usage(payload, input_field, output_field)
+
     @property
     def host(self) -> str:
         """The provider API host requests go to (shown before an inference is sent)."""
@@ -179,9 +276,10 @@ class AiProviderAdapter(ABC):
         headers: dict[str, str],
         params: dict[str, object] | None = None,
         json: dict[str, object] | None = None,
+        timeout: float = REQUEST_TIMEOUT_SECONDS,
     ) -> httpx.Response:
         try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.request(
                     method,
                     url,
@@ -217,13 +315,26 @@ class AiProviderAdapter(ABC):
         model: str,
         prompt: str,
         max_output_tokens: int,
+        *,
+        timeout: float = COMPLETION_TIMEOUT_SECONDS,
+        options: CompletionOptions | None = None,
     ) -> AdapterUsage:
         """Send one user message with ``max_output_tokens`` as the provider's
         max-tokens parameter (:attr:`_MAX_TOKENS_FIELD`), and return the
-        provider-reported usage.
+        provider-reported usage (and completion text when available).
 
         Only :mod:`cti.services.ai.gateway` may call this for accounted actions.
         """
+
+    def supports_web_research(self, model: str) -> bool:
+        """Whether ``model`` can use this provider's own web tools here."""
+        return False
+
+    def _require_web_support(self, model: str, options: CompletionOptions | None) -> None:
+        if options is not None and options.web_tools and not self.supports_web_research(model):
+            raise AiAdapterError(
+                make_ai_error(AiErrorCategory.WEB_RESEARCH_UNSUPPORTED), sent=False
+            )
 
     async def inference_test(
         self,
@@ -232,7 +343,43 @@ class AiProviderAdapter(ABC):
         max_output_tokens: int = DEFAULT_INFERENCE_MAX_OUTPUT_TOKENS,
     ) -> AdapterUsage:
         """Send the fixed, explicitly confirmed inference prompt."""
-        return await self.complete(api_key, model, INFERENCE_PROMPT, max_output_tokens)
+        return await self.complete(
+            api_key,
+            model,
+            INFERENCE_PROMPT,
+            max_output_tokens,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+
+    async def _post_payload(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        model: str,
+        prompt: str,
+        max_output_tokens: int,
+        timeout: float,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, object]:
+        response = await self._request(
+            "POST",
+            url,
+            headers=headers,
+            json={
+                "model": model,
+                self._MAX_TOKENS_FIELD: max_output_tokens,
+                "messages": [{"role": "user", "content": prompt}],
+                **(extra or {}),
+            },
+            timeout=timeout,
+        )
+        payload = parse_json(response)
+        if not isinstance(payload, dict):
+            raise AiAdapterError(
+                make_ai_error(AiErrorCategory.PROVIDER_ERROR), status_code=response.status_code
+            )
+        return payload
 
     async def _post_message(
         self,
@@ -244,23 +391,53 @@ class AiProviderAdapter(ABC):
         max_output_tokens: int,
         input_field: str,
         output_field: str,
+        timeout: float = COMPLETION_TIMEOUT_SECONDS,
+        extract_text: bool = True,
     ) -> AdapterUsage:
-        response = await self._request(
-            "POST",
+        payload = await self._post_payload(
             url,
             headers=headers,
-            json={
-                "model": model,
-                self._MAX_TOKENS_FIELD: max_output_tokens,
-                "messages": [{"role": "user", "content": prompt}],
-            },
+            model=model,
+            prompt=prompt,
+            max_output_tokens=max_output_tokens,
+            timeout=timeout,
         )
-        payload = parse_json(response)
-        if not isinstance(payload, dict):
-            raise AiAdapterError(
-                make_ai_error(AiErrorCategory.PROVIDER_ERROR), status_code=response.status_code
-            )
-        return parse_usage(payload, input_field, output_field)
+        usage = self._read_usage(payload, input_field, output_field)
+        truncated = self._is_truncated(payload)
+        if not extract_text:
+            return AdapterUsage(usage.input_tokens, usage.output_tokens, truncated=truncated)
+        return AdapterUsage(
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            text=extract_completion_text(payload),
+            truncated=truncated,
+        )
+
+
+def extract_completion_text(payload: dict[str, object]) -> str | None:
+    """Pull assistant text from OpenAI-style or Anthropic Messages payloads."""
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            message = first.get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"]
+            if isinstance(first.get("text"), str):
+                return first["text"]
+    content = payload.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+        if parts:
+            return "".join(parts)
+    return None
 
 
 def sorted_models(models: list[AiModel]) -> list[AiModel]:

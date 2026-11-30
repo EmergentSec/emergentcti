@@ -11,6 +11,39 @@ import { useToast } from '@/contexts/ToastContext'
 import { aiRequestErrorMessage } from '@/lib/aiErrors'
 import { AI_PROVIDERS, type AiModelPricingRow, type AiProvider } from '@/types/ai'
 
+const actionOf = (row: AiModelPricingRow) =>
+  row.source === 'admin' ? 'Edit' : row.source === 'default' ? 'Override' : 'Set'
+
+function PriceSource({ row }: { row: AiModelPricingRow }) {
+  if (row.source === 'admin') return <span>Set by admin</span>
+  if (row.source === 'none') return <span className="text-muted-foreground">No known price</span>
+  const label = `Default, as of ${row.as_of}`
+  return (
+    <div className="space-y-0.5">
+      {row.source_url ? (
+        <a
+          href={row.source_url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-primary underline-offset-2 hover:underline"
+        >
+          {label}
+        </a>
+      ) : (
+        <span>{label}</span>
+      )}
+      {row.long_context && (
+        <p className="text-muted-foreground">
+          {`From ${row.long_context.above_tokens.toLocaleString('en-US')} input tokens: ${row.long_context.input_usd_per_mtok} in, ${row.long_context.output_usd_per_mtok} out`}
+        </p>
+      )}
+      {row.estimate_input_usd_per_mtok && (
+        <p className="text-muted-foreground">{`Input estimated at ${row.estimate_input_usd_per_mtok} (cache writes)`}</p>
+      )}
+    </div>
+  )
+}
+
 export function AiPricingTable() {
   const { toast } = useToast()
   const { data, isLoading, error } = useAiPricing()
@@ -24,6 +57,7 @@ export function AiPricingTable() {
   const [formError, setFormError] = useState<string | null>(null)
   const [editing, setEditing] = useState<{ provider: AiProvider; model: string } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<AiModelPricingRow | null>(null)
+  const [showAll, setShowAll] = useState(false)
 
   const resetForm = () => {
     setEditing(null)
@@ -37,8 +71,8 @@ export function AiPricingTable() {
     setEditing({ provider: row.provider, model: row.model })
     setProvider(row.provider)
     setModel(row.model)
-    setInputPrice(row.input_usd_per_mtok)
-    setOutputPrice(row.output_usd_per_mtok)
+    setInputPrice(row.input_usd_per_mtok ?? '')
+    setOutputPrice(row.output_usd_per_mtok ?? '')
     setFormError(null)
   }
 
@@ -90,7 +124,9 @@ export function AiPricingTable() {
     )
   }
 
-  const items = data?.items ?? []
+  const all = data?.items ?? []
+  const relevant = all.filter((row) => row.in_use || row.source === 'admin')
+  const items = showAll || relevant.length === 0 ? all : relevant
 
   return (
     <Card>
@@ -100,7 +136,9 @@ export function AiPricingTable() {
             Model pricing
           </h3>
           <p className="mt-1 text-sm text-muted-foreground">
-            Admin-entered USD per million tokens. Used for local cost estimates only.
+            Input is what the model reads and output is what it writes, thinking included, in USD per million tokens.
+            Prices default to the provider's published standard API price; change one only to override it. Used for
+            local cost estimates, not invoices.
           </p>
         </div>
 
@@ -163,14 +201,16 @@ export function AiPricingTable() {
                 <TableHead>Model</TableHead>
                 <TableHead>Input $/Mtok</TableHead>
                 <TableHead>Output $/Mtok</TableHead>
+                <TableHead>Price from</TableHead>
                 <TableHead />
               </TableRow>
             </TableHeader>
             <TableBody>
               {items.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="text-sm text-muted-foreground">
-                    No pricing rows yet. Unpriced models follow the unpriced-model policy above.
+                  <TableCell colSpan={6} className="text-sm text-muted-foreground">
+                    No models yet. Save a provider key and choose a model. Models with no known price follow the
+                    unpriced-model policy above.
                   </TableCell>
                 </TableRow>
               ) : (
@@ -178,20 +218,23 @@ export function AiPricingTable() {
                   <TableRow key={`${row.provider}-${row.model}`}>
                     <TableCell>{row.provider}</TableCell>
                     <TableCell className="font-mono text-xs">{row.model}</TableCell>
-                    <TableCell>{row.input_usd_per_mtok}</TableCell>
-                    <TableCell>{row.output_usd_per_mtok}</TableCell>
+                    <TableCell>{row.input_usd_per_mtok ?? '—'}</TableCell>
+                    <TableCell>{row.output_usd_per_mtok ?? '—'}</TableCell>
+                    <TableCell className="text-xs">
+                      <PriceSource row={row} />
+                    </TableCell>
                     <TableCell>
                       <div className="flex justify-end gap-1">
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
-                          aria-label={`Edit pricing for ${row.provider}/${row.model}`}
+                          aria-label={`${actionOf(row)} pricing for ${row.provider}/${row.model}`}
                           onClick={() => startEdit(row)}
                         >
-                          Edit
+                          {actionOf(row)}
                         </Button>
-                        <Button
+                        {row.source === 'admin' && <Button
                           type="button"
                           variant="ghost"
                           size="sm"
@@ -201,7 +244,7 @@ export function AiPricingTable() {
                           onClick={() => setDeleteTarget(row)}
                         >
                           Delete
-                        </Button>
+                        </Button>}
                       </div>
                     </TableCell>
                   </TableRow>
@@ -209,6 +252,11 @@ export function AiPricingTable() {
               )}
             </TableBody>
           </Table>
+        )}
+        {relevant.length > 0 && relevant.length < all.length && (
+          <Button type="button" variant="outline" size="sm" onClick={() => setShowAll((shown) => !shown)}>
+            {showAll ? 'Show fewer models' : `Show all ${all.length} models`}
+          </Button>
         )}
       </section>
 
@@ -219,8 +267,8 @@ export function AiPricingTable() {
             <code className="break-all font-mono text-xs text-foreground">
               {deleteTarget ? `${deleteTarget.provider}/${deleteTarget.model}` : ''}
             </code>
-            ? Its costs become unknown, and if the unpriced-model policy is “Block”, inference tests for this model
-            will be blocked.
+            ? The model goes back to its default price. Without one its costs become unknown, and if the
+            unpriced-model policy is “Block”, requests to it will be blocked.
           </p>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={() => setDeleteTarget(null)}>

@@ -17,6 +17,7 @@ from cti.models.report import (
     report_observables,
 )
 from cti.models.tag import Tag, export_profile_tags, observable_tags, report_tags
+from cti.models.threat_intel import ThreatIntelItem
 from cti.models.tlp import Tlp
 from cti.models.user import User, UserRole
 
@@ -51,6 +52,7 @@ __all__ = [
     "ReportAttachment",
     "ReportOrigin",
     "Tag",
+    "ThreatIntelItem",
     "Tlp",
     "User",
     "UserRole",

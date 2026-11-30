@@ -93,6 +93,7 @@ async def test_settings_always_lists_all_providers(client: AsyncClient) -> None:
     ]
     assert all(not item["configured"] for item in response.json()["providers"])
     assert response.json()["default"] is None
+    assert response.json()["roles"] == {"research": None, "writer": None}
 
 
 async def test_key_is_encrypted_and_save_makes_no_network_call(
@@ -552,3 +553,23 @@ async def test_settings_row_uses_singleton_id(
 
     rows = (await db_session.scalars(select(AiSettingsRecord))).all()
     assert [row.id for row in rows] == [1]
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "supported"),
+    [
+        ("anthropic", "claude-sonnet-5", True),
+        ("anthropic", "claude-unlisted", False),
+        ("openai", "gpt-test", False),
+    ],
+)
+async def test_settings_say_whether_the_research_model_can_search(
+    client: AsyncClient, provider: str, model: str, supported: bool
+) -> None:
+    assert (await client.get(BASE)).json()["research_web_search"] is None
+    await client.put(f"{BASE}/providers/{provider}", json={"api_key": FAKE_KEY})
+    saved = await client.put(
+        f"{BASE}/roles/research", json={"provider": provider, "model": model, "is_custom": True}
+    )
+    assert saved.status_code == 200, saved.text
+    assert (await client.get(BASE)).json()["research_web_search"] is supported

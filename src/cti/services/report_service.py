@@ -4,7 +4,7 @@ import hashlib
 import unicodedata
 from datetime import datetime, time, timedelta
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from sqlalchemy import delete, func, insert, or_, select
@@ -18,6 +18,7 @@ from cti.services.confidence import recompute_effective_confidence
 
 if TYPE_CHECKING:
     import uuid
+    from collections.abc import Sequence
 
     from fastapi import UploadFile
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -135,11 +136,19 @@ async def create_report(
     data: ReportCreate,
     *,
     created_by_id: uuid.UUID | None,
+    ai_sources: Sequence[str] | None = None,
+    ai_kev: dict[str, Any] | None = None,
 ) -> Report:
+    """``ai_sources`` and ``ai_kev`` are server-recorded: no request schema has them."""
     values = data.model_dump()
     if values.get("tlp") is not None:
         values["tlp"] = values["tlp"].value
-    report = Report(**values, created_by_id=created_by_id)
+    report = Report(
+        **values,
+        created_by_id=created_by_id,
+        ai_sources=None if ai_sources is None else list(ai_sources),
+        ai_kev=ai_kev,
+    )
     db.add(report)
     await db.flush()
     result = await get_report(db, report.id)
@@ -156,6 +165,10 @@ def _validate_merged_ai_provenance(report: Report, updates: dict[str, object]) -
     )
     if not is_ai_generated and any(value is not None for value in provenance):
         raise ReportValidationError("ai_* fields require is_ai_generated=true")
+    if not is_ai_generated and (report.ai_sources is not None or report.ai_kev is not None):
+        raise ReportValidationError(
+            "A report with recorded sources or KEV status stays marked as AI-generated"
+        )
 
 
 async def update_report(

@@ -1,0 +1,22 @@
+Summary:
+  A compromised npm maintainer account published versions of 'left-padder' that steal CI tokens.
+
+Key facts:
+  - Affected: left-padder 2.1.1, 2.1.2
+  - Patched in: 2.1.3 (2026-11-21)
+  - Exploited in the wild: yes
+  - IOCs: hxxps://npm-cdn[.]example/x.js, sha256 abababababababababababababababababababababababababababababababab
+
+MITRE techniques exercised:
+  - T1195.002: Compromise Software Supply Chain
+  - T1552.001: Credentials In Files
+
+Sources cited:
+  - https://github.com/advisories/GHSA-xxxx-yyyy-zzzz: versions
+  - https://registry.npmjs.org/left-padder: publish times
+
+Open questions / uncertain items:
+  - Whether other packages by this maintainer were touched
+
+Recommended next step:
+  - Rotate CI tokens used since 2026-11-19 and pin 2.1.3.

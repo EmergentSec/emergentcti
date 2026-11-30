@@ -1,0 +1,22 @@
+Summary:
+  A use-after-free in the Linux kernel's traffic control (net/sched) lets a local user gain root.
+
+Key facts:
+  - CVSS / severity: 7.8 HIGH (v3.1, NVD)
+  - Affected: Linux 5.15 to 6.11; Red Hat Enterprise Linux 9, Ubuntu 24.04
+  - Patched in: 6.11.4 / 6.6.57 (2026-10-17)
+  - Public PoC: yes
+  - Exploited in the wild: no public evidence
+
+MITRE techniques exercised:
+  - T1068: Exploitation for Privilege Escalation
+
+Sources cited:
+  - https://git.kernel.org/linus/abc123: fix
+  - https://access.redhat.com/security/cve/CVE-2026-2222: affected products
+
+Open questions / uncertain items:
+  - Exploitability with CONFIG_USER_NS disabled
+
+Recommended next step:
+  - Patch, or restrict unprivileged user namespaces.

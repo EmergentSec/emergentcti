@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -12,6 +13,7 @@ from sqlalchemy import select
 from cti.models.audit import AuditEvent
 from cti.schemas.ai import AiError, AiErrorCategory, AiModel
 from cti.services import ai_settings_service, audit
+from cti.services.ai import gateway
 from cti.services.ai.base import AiAdapterError
 from tests.policy_helpers import non_admin_client
 
@@ -370,3 +372,121 @@ async def test_inference_test_provider_error_body_is_not_stored(
     assert found[-1].outcome == "failed"
     assert found[-1].summary["error_code"] == response.json()["error"]["category"]
     assert SENTINEL not in await rows_json(db_session)
+
+
+@pytest.mark.parametrize("stage", ["initiated", "provider"])
+async def test_cancelled_inference_test_leaves_a_terminal_event(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    adapter: MagicMock,
+    priced_gpt_test: None,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+) -> None:
+    await configure(client)
+    entered, go, original = asyncio.Event(), asyncio.Event(), audit.record_independent
+
+    async def held(**kwargs: Any) -> Any:
+        if stage == "initiated" and kwargs["outcome"] == audit.AuditOutcome.INITIATED:
+            entered.set()
+            await go.wait()
+        return await original(**kwargs)
+
+    async def never(*_args: object, **_kwargs: object) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(audit, "record_independent", held)
+    adapter.inference_test = AsyncMock(side_effect=never)
+    task = asyncio.create_task(
+        client.post(
+            f"{BASE}/providers/openai/inference-test", json={"model": "gpt-test", "confirm": True}
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 20)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    go.set()
+    while audit._pending_writes or gateway._pending:
+        await asyncio.sleep(0.01)
+    assert adapter.inference_test.await_count == (0 if stage == "initiated" else 1)
+    found = await events(db_session, "ai.request")
+    assert sorted(e.outcome for e in found) == ["failed", "initiated"]
+
+
+@pytest.mark.parametrize("never_ran", [True, False])
+async def test_inference_test_pre_dispatch_timeout_is_recorded_once(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    adapter: MagicMock,
+    priced_gpt_test: None,
+    monkeypatch: pytest.MonkeyPatch,
+    never_ran: bool,
+) -> None:
+    await configure(client)
+    if never_ran:
+        monkeypatch.setattr(gateway, "PRE_DISPATCH_SECONDS", 0)
+    else:
+
+        async def lost(*_args: object) -> bool:
+            return False
+
+        monkeypatch.setattr(gateway, "_still_reserved", lost)
+    response = await client.post(
+        f"{BASE}/providers/openai/inference-test", json={"model": "gpt-test", "confirm": True}
+    )
+    assert response.status_code == 503
+    adapter.inference_test.assert_not_awaited()
+    found = [
+        (e.outcome, e.summary.get("error_code")) for e in await events(db_session, "ai.request")
+    ]
+    failed = ("failed", "pre_dispatch_timeout")
+    assert found == ([failed] if never_ran else [("initiated", None), failed])
+
+
+@pytest.mark.parametrize("cause", ["reservation_lost", "provider_error"])
+async def test_inference_test_is_not_held_by_a_hung_terminal_write(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    adapter: MagicMock,
+    priced_gpt_test: None,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+) -> None:
+    await configure(client)
+    monkeypatch.setattr(audit, "FAILURE_WRITE_WAIT_SECONDS", 0.2)
+    go, original = asyncio.Event(), audit.record_independent
+
+    async def record(**kwargs: Any) -> Any:
+        if kwargs["outcome"] == audit.AuditOutcome.FAILED:
+            await go.wait()
+        return await original(**kwargs)
+
+    async def lost(*_args: object) -> bool:
+        return False
+
+    monkeypatch.setattr(audit, "record_independent", record)
+    if cause == "reservation_lost":
+        monkeypatch.setattr(gateway, "_still_reserved", lost)
+    else:
+        adapter.inference_test = AsyncMock(side_effect=provider_error(AiErrorCategory.RATE_LIMITED))
+    request = asyncio.ensure_future(
+        client.post(
+            f"{BASE}/providers/openai/inference-test", json={"model": "gpt-test", "confirm": True}
+        )
+    )
+    # Not wait_for: cancelling would end the hang and hide it.
+    await asyncio.wait({request}, timeout=10)
+    held = not request.done()
+    if held:
+        go.set()
+    response = await request
+    assert not held
+    assert response.status_code == (503 if cause == "reservation_lost" else 200)
+    assert [e.outcome for e in await events(db_session, "ai.request")] == ["initiated"]
+    go.set()
+    while audit._pending_writes or gateway._pending:
+        await asyncio.sleep(0.01)
+    found = [e.outcome for e in await events(db_session, "ai.request")]
+    assert found == ["initiated", "failed"]

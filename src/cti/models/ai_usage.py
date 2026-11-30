@@ -36,6 +36,8 @@ class AiAction(enum.StrEnum):
     """Actions that are accounted. Model listing and credential checks never are."""
 
     INFERENCE_TEST = "inference_test"
+    THREAT_RESEARCH = "threat_research"
+    REPORT_WRITE = "report_write"
 
 
 class UsageStatus(enum.StrEnum):
@@ -74,8 +76,8 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-#: Defaults written by migration 011 and used when the singleton is missing.
-DEFAULT_MAX_OUTPUT_TOKENS = 1024
+#: Defaults written by migrations 011 and 014 and used when the singleton is missing.
+DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 DEFAULT_MAX_CONCURRENT_REQUESTS = 2
 DEFAULT_MAX_REQUESTS_PER_MINUTE = 10
 
@@ -123,7 +125,7 @@ class AiUsagePolicy(Base):
 
 
 class AiModelPricing(Base):
-    """Admin-entered prices. No built-in price table ships."""
+    """Admin-entered prices. They override ``services.ai.pricing_catalog``."""
 
     __tablename__ = "ai_model_pricing"
     __table_args__ = (

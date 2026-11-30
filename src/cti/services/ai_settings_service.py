@@ -25,12 +25,16 @@ from cti.schemas.ai import (
     AiErrorCategory,
     AiInferencePreview,
     AiInferenceResult,
+    AiLongContextPrice,
     AiModel,
     AiModelList,
     AiModelPricingList,
     AiModelPricingOut,
     AiModelPricingUpdate,
+    AiModelRole,
+    AiModelRoles,
     AiProviderStatus,
+    AiRoleUpdate,
     AiSettings,
     AiUsageBudget,
     AiUsageByDay,
@@ -48,6 +52,7 @@ from cti.schemas.ai import (
 from cti.services.ai import gateway
 from cti.services.ai.base import INFERENCE_PROMPT, AiAdapterError, make_ai_error, sorted_models
 from cti.services.ai.catalog import fallback_models
+from cti.services.ai.pricing_catalog import OFFICIAL_HOSTS, default_price
 from cti.services.ai.registry import get_adapter
 
 if TYPE_CHECKING:
@@ -149,16 +154,37 @@ def _cached_models(config: AiProviderConfig) -> list[AiModel] | None:
         return None
 
 
-async def _flush_with_orphan_cleanup(db: AsyncSession) -> None:
-    settings = await db.get(AiSettingsRecord, 1)
-    if (
-        settings is not None
-        and settings.default_provider is None
-        and settings.default_model is not None
-    ):
+def _clear_orphaned_pairs(settings: AiSettingsRecord) -> None:
+    if settings.default_provider is None and settings.default_model is not None:
         settings.default_model = None
         settings.default_model_is_custom = False
+    if settings.research_provider is None and settings.research_model is not None:
+        settings.research_model = None
+        settings.research_model_is_custom = False
+    if settings.writer_provider is None and settings.writer_model is not None:
+        settings.writer_model = None
+        settings.writer_model_is_custom = False
+
+
+async def _flush_with_orphan_cleanup(db: AsyncSession) -> None:
+    settings = await db.get(AiSettingsRecord, 1)
+    if settings is not None:
+        _clear_orphaned_pairs(settings)
     await db.flush()
+
+
+def _slot_as_default(
+    provider: AiProvider | str | None,
+    model: str | None,
+    is_custom: bool,
+) -> AiDefault | None:
+    if provider is None or model is None:
+        return None
+    return AiDefault(
+        provider=AiProvider(provider),
+        model=model,
+        is_custom=is_custom,
+    )
 
 
 async def get_settings(db: AsyncSession) -> AiSettings:
@@ -168,19 +194,34 @@ async def get_settings(db: AsyncSession) -> AiSettings:
     }
     settings = await db.get(AiSettingsRecord, 1)
     default = None
-    if (
-        settings is not None
-        and settings.default_provider is not None
-        and settings.default_model is not None
-    ):
-        default = AiDefault(
-            provider=AiProvider(settings.default_provider),
-            model=settings.default_model,
-            is_custom=settings.default_model_is_custom,
+    roles = AiModelRoles(research=None, writer=None)
+    if settings is not None:
+        default = _slot_as_default(
+            settings.default_provider,
+            settings.default_model,
+            settings.default_model_is_custom,
+        )
+        roles = AiModelRoles(
+            research=_slot_as_default(
+                settings.research_provider,
+                settings.research_model,
+                settings.research_model_is_custom,
+            ),
+            writer=_slot_as_default(
+                settings.writer_provider,
+                settings.writer_model,
+                settings.writer_model_is_custom,
+            ),
         )
     return AiSettings(
         providers=[_provider_status(provider, configured.get(provider)) for provider in AiProvider],
         default=default,
+        roles=roles,
+        research_web_search=(
+            get_adapter(roles.research.provider).supports_web_research(roles.research.model)
+            if roles.research is not None
+            else None
+        ),
     )
 
 
@@ -214,10 +255,19 @@ async def save_provider_key(
 async def delete_provider(db: AsyncSession, provider: AiProvider) -> None:
     config = await _require_provider_config(db, provider, status_code=404)
     settings = await db.get(AiSettingsRecord, 1)
-    if settings is not None and settings.default_provider == provider:
-        settings.default_provider = None
-        settings.default_model = None
-        settings.default_model_is_custom = False
+    if settings is not None:
+        if settings.default_provider == provider:
+            settings.default_provider = None
+            settings.default_model = None
+            settings.default_model_is_custom = False
+        if settings.research_provider == provider:
+            settings.research_provider = None
+            settings.research_model = None
+            settings.research_model_is_custom = False
+        if settings.writer_provider == provider:
+            settings.writer_provider = None
+            settings.writer_model = None
+            settings.writer_model_is_custom = False
     await db.delete(config)
     await _flush_with_orphan_cleanup(db)
 
@@ -308,10 +358,10 @@ async def list_models(
     )
 
 
-async def set_default(
+async def _validate_model_choice(
     db: AsyncSession,
     update: AiDefaultUpdate,
-) -> AiDefault:
+) -> AiProviderConfig:
     config = await _require_provider_config(db, update.provider)
     if not update.is_custom:
         candidates = _cached_models(config)
@@ -328,11 +378,23 @@ async def set_default(
                     ),
                 ),
             )
+    return config
 
+
+async def _ensure_settings(db: AsyncSession) -> AiSettingsRecord:
     settings = await db.get(AiSettingsRecord, 1)
     if settings is None:
         settings = AiSettingsRecord(id=1)
         db.add(settings)
+    return settings
+
+
+async def set_default(
+    db: AsyncSession,
+    update: AiDefaultUpdate,
+) -> AiDefault:
+    await _validate_model_choice(db, update)
+    settings = await _ensure_settings(db)
     settings.default_provider = update.provider
     settings.default_model = update.model
     settings.default_model_is_custom = update.is_custom
@@ -352,6 +414,65 @@ async def clear_default(db: AsyncSession) -> None:
     settings.default_model = None
     settings.default_model_is_custom = False
     await _flush_with_orphan_cleanup(db)
+
+
+async def set_role(
+    db: AsyncSession,
+    role: AiModelRole,
+    update: AiRoleUpdate,
+) -> AiDefault:
+    await _validate_model_choice(db, update)
+    settings = await _ensure_settings(db)
+    if role == AiModelRole.RESEARCH:
+        settings.research_provider = update.provider
+        settings.research_model = update.model
+        settings.research_model_is_custom = update.is_custom
+    else:
+        settings.writer_provider = update.provider
+        settings.writer_model = update.model
+        settings.writer_model_is_custom = update.is_custom
+    await _flush_with_orphan_cleanup(db)
+    return AiDefault(
+        provider=update.provider,
+        model=update.model,
+        is_custom=update.is_custom,
+    )
+
+
+async def clear_role(db: AsyncSession, role: AiModelRole) -> None:
+    settings = await db.get(AiSettingsRecord, 1)
+    if settings is None:
+        return
+    if role == AiModelRole.RESEARCH:
+        settings.research_provider = None
+        settings.research_model = None
+        settings.research_model_is_custom = False
+    else:
+        settings.writer_provider = None
+        settings.writer_model = None
+        settings.writer_model_is_custom = False
+    await _flush_with_orphan_cleanup(db)
+
+
+async def get_role_selection(
+    db: AsyncSession,
+    role: AiModelRole,
+) -> AiDefault:
+    """Return the configured model for a pipeline role, or raise if unset."""
+    settings = await get_settings(db)
+    selection = settings.roles.research if role == AiModelRole.RESEARCH else settings.roles.writer
+    if selection is None:
+        raise AiSettingsServiceError(
+            409,
+            AiError(
+                category=AiErrorCategory.NOT_CONFIGURED,
+                message=(
+                    f"No {role.value} model is configured. "
+                    "Choose a research and writer model under AI settings."
+                ),
+            ),
+        )
+    return selection
 
 
 async def inference_test(
@@ -412,7 +533,13 @@ async def inference_preview(
     """
     policy = await gateway.read_policy(db)
     pricing = await gateway.read_pricing(db, provider, model)
-    reserved = gateway.reservation_upper_bound(INFERENCE_PROMPT, policy.max_output_tokens, pricing)
+    limit = gateway.output_limit(AiAction.INFERENCE_TEST, policy.max_output_tokens)
+    reserved = gateway.reservation_upper_bound(
+        INFERENCE_PROMPT,
+        limit,
+        pricing,
+        reasoning_allowance=gateway.reasoning_allowance(provider),
+    )
     decision: str = "allowed"
     if pricing is None and policy.unpriced_model_policy != UnpricedModelPolicy.PERMIT:
         decision = "blocked_unpriced"
@@ -428,8 +555,9 @@ async def inference_preview(
             "model": model,
             "action": AiAction.INFERENCE_TEST.value,
             "content": INFERENCE_PROMPT,
-            "max_output_tokens": policy.max_output_tokens,
+            "max_output_tokens": limit,
             "pricing_known": pricing is not None,
+            "pricing_source": None if pricing is None else pricing.source,
             "estimated_max_cost_usd": gateway.format_usd(reserved),
             "policy_decision": decision,
             "destination_note": f"Sent to {display_name} ({get_adapter(provider).host})",
@@ -746,25 +874,86 @@ async def update_usage_policy(db: AsyncSession, update: AiUsagePolicyUpdate) -> 
     return policy_out(policy)
 
 
-def pricing_out(row: AiModelPricing) -> AiModelPricingOut:
-    return AiModelPricingOut.model_validate(
-        {
-            "provider": row.provider,
-            "model": row.model,
-            "input_usd_per_mtok": _price_str(row.input_usd_per_mtok),
-            "output_usd_per_mtok": _price_str(row.output_usd_per_mtok),
-            "updated_at": gateway.as_utc(row.updated_at) if row.updated_at else None,
-        }
+def pricing_out(row: AiModelPricing, *, in_use: bool = False) -> AiModelPricingOut:
+    """An admin's own price."""
+    return AiModelPricingOut(
+        provider=AiProvider(row.provider),
+        model=row.model,
+        source="admin",
+        input_usd_per_mtok=_price_str(row.input_usd_per_mtok),
+        output_usd_per_mtok=_price_str(row.output_usd_per_mtok),
+        updated_at=gateway.as_utc(row.updated_at) if row.updated_at else None,
+        as_of=None,
+        source_url=None,
+        long_context=None,
+        estimate_input_usd_per_mtok=None,
+        in_use=in_use,
+    )
+
+
+def _default_out(provider: AiProvider, model: str, *, in_use: bool) -> AiModelPricingOut:
+    """The catalog's price, or that there is none."""
+    price = default_price(provider, model)
+    tier = None if price is None else price.long_context
+    return AiModelPricingOut(
+        provider=provider,
+        model=model,
+        source="none" if price is None else "default",
+        input_usd_per_mtok=None if price is None else _price_str(price.input),
+        output_usd_per_mtok=None if price is None else _price_str(price.output),
+        updated_at=None,
+        as_of=None if price is None else price.as_of,
+        source_url=None if price is None else price.source_url,
+        long_context=(
+            None
+            if tier is None
+            else AiLongContextPrice(
+                above_tokens=tier.above_tokens,
+                input_usd_per_mtok=_price_str(tier.input),
+                output_usd_per_mtok=_price_str(tier.output),
+            )
+        ),
+        estimate_input_usd_per_mtok=(
+            None
+            if price is None or price.cache_write is None
+            else _price_str(price.cache_write)
+        ),
+        in_use=in_use,
     )
 
 
 async def list_pricing(db: AsyncSession) -> AiModelPricingList:
-    rows = (
-        await db.scalars(
-            select(AiModelPricing).order_by(AiModelPricing.provider, AiModelPricing.model)
-        )
-    ).all()
-    return AiModelPricingList(items=[pricing_out(row) for row in rows])
+    """Admin prices, the selected models, and what configured providers list.
+
+    OpenRouter lists hundreds of models and has no defaults, so its models appear
+    only when selected or priced.
+    """
+    rows = {
+        (AiProvider(row.provider), row.model): row
+        for row in (await db.scalars(select(AiModelPricing))).all()
+    }
+    selected: set[tuple[AiProvider, str]] = set()
+    settings = await get_settings(db)
+    for choice in (settings.default, settings.roles.research, settings.roles.writer):
+        if choice is not None:
+            selected.add((choice.provider, choice.model))
+    listed: set[tuple[AiProvider, str]] = set()
+    for config in (await db.scalars(select(AiProviderConfig))).all():
+        if config.provider in OFFICIAL_HOSTS:
+            models = _cached_models(config) or fallback_models(config.provider)
+            listed.update((config.provider, model.id) for model in models)
+    keys = sorted(
+        {*rows, *selected, *listed},
+        key=lambda key: (key not in selected, key not in rows, key[0].value, key[1]),
+    )
+    return AiModelPricingList(
+        items=[
+            pricing_out(rows[key], in_use=key in selected)
+            if key in rows
+            else _default_out(*key, in_use=key in selected)
+            for key in keys
+        ]
+    )
 
 
 async def get_pricing(

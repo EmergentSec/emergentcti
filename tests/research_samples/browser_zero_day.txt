@@ -1,0 +1,22 @@
+Summary:
+  A type confusion in Chromium's V8 is exploited against journalists.
+
+Key facts:
+  - CVSS / severity: 8.8 (v3.1, CISA-ADP)
+  - Affected: Chrome before 142.0.7444.60, Edge and Brave
+  - Patched in: 142.0.7444.60
+  - Public PoC: no
+  - Exploited in the wild: yes, Google TAG
+
+MITRE techniques exercised:
+  - T1203: Exploitation for Client Execution
+  - T1189: Drive-by Compromise
+
+Sources cited:
+  - https://chromereleases.googleblog.com/: release note
+
+Open questions / uncertain items:
+  - Targeting scope; vendor withheld details, confidential by policy
+
+Recommended next step:
+  - Force-update browsers and check for crashes in the renderer.

@@ -38,6 +38,12 @@ class AiErrorCategory(enum.StrEnum):
     MODEL_BLOCKED_UNPRICED = "model_blocked_unpriced"
     SHARING_FORBIDDEN = "sharing_forbidden"
     SHARING_NOT_APPROVED = "sharing_not_approved"
+    # Web research (#44). They never occur on ``check`` either.
+    WEB_RESEARCH_UNSUPPORTED = "web_research_unsupported"
+    WEB_RESEARCH_RESTRICTED = "web_research_restricted"
+    RESEARCH_NOT_PERFORMED = "research_not_performed"
+    RESEARCH_INCOMPLETE = "research_incomplete"
+    MODEL_REFUSED = "model_refused"
 
 
 class AiModel(BaseModel):
@@ -69,9 +75,24 @@ class AiDefault(BaseModel):
     is_custom: bool
 
 
+class AiModelRole(enum.StrEnum):
+    RESEARCH = "research"
+    WRITER = "writer"
+
+
+class AiModelRoles(BaseModel):
+    """Per-purpose model slots for the threat-intel pipeline."""
+
+    research: AiDefault | None
+    writer: AiDefault | None
+
+
 class AiSettings(BaseModel):
     providers: list[AiProviderStatus]
     default: AiDefault | None
+    roles: AiModelRoles
+    #: Whether the research model can search the web; None when none is chosen.
+    research_web_search: bool | None
 
 
 class AiModelList(BaseModel):
@@ -151,6 +172,10 @@ class AiDefaultUpdate(BaseModel):
         return _validate_model_id(value)
 
 
+class AiRoleUpdate(AiDefaultUpdate):
+    """Same shape as the default update; the role is selected by the path."""
+
+
 class AiInferenceTestRequest(BaseModel):
     model: str
     confirm: Literal[True]
@@ -216,6 +241,7 @@ class AiInferencePreview(BaseModel):
     content: str
     max_output_tokens: int
     pricing_known: bool
+    pricing_source: Literal["admin", "default"] | None
     estimated_max_cost_usd: str | None
     policy_decision: Literal["allowed", "blocked_unpriced", "over_budget"]
     destination_note: str
@@ -326,12 +352,31 @@ class AiUsagePolicyUpdate(BaseModel):
         return str(_decimal(value, places=4, maximum=_MAX_BUDGET, field="monthly_budget_usd"))
 
 
-class AiModelPricingOut(BaseModel):
-    provider: AiProvider
-    model: str
+class AiLongContextPrice(BaseModel):
+    """Prices of a whole request whose prompt has at least ``above_tokens``."""
+
+    above_tokens: int
     input_usd_per_mtok: str
     output_usd_per_mtok: str
+
+
+class AiModelPricingOut(BaseModel):
+    """The effective price of one model and where it comes from."""
+
+    provider: AiProvider
+    model: str
+    source: Literal["admin", "default", "none"]
+    input_usd_per_mtok: str | None
+    output_usd_per_mtok: str | None
+    #: When an admin set it.
     updated_at: datetime | None
+    #: When the default was read from ``source_url``.
+    as_of: str | None
+    source_url: str | None
+    long_context: AiLongContextPrice | None
+    #: Set when estimates use another input price, because any input may be a cache write.
+    estimate_input_usd_per_mtok: str | None
+    in_use: bool
 
 
 class AiModelPricingList(BaseModel):

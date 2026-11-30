@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from sqlalchemy import select
 
+from cti.models.ai import AiProvider, AiProviderConfig
 from cti.models.ai_usage import AiUsagePolicy, AiUsageRecord
 from cti.models.audit import AuditEvent
 from cti.services.ai import gateway
@@ -122,7 +123,7 @@ async def test_policy_defaults_and_guarantee(client: AsyncClient) -> None:
     body = response.json()
     assert {k: v for k, v in body.items() if k != "updated_at"} == {
         "monthly_budget_usd": None,
-        "max_output_tokens": 1024,
+        "max_output_tokens": 16000,
         "max_concurrent_requests": 2,
         "max_requests_per_minute": 10,
         "unpriced_model_policy": "block",
@@ -149,7 +150,7 @@ async def test_policy_update_is_full_replacement_and_audited(
         "ai_usage_policy",
         "policy",
     )
-    assert first.summary["before"]["max_output"] == 1024
+    assert first.summary["before"]["max_output"] == 16000
     assert first.summary["after"] == {
         "monthly_budget_usd": "10.5000",
         "max_output": 256,
@@ -270,6 +271,7 @@ async def test_preview_unpriced_is_blocked_and_makes_no_call(
         "content": INFERENCE_PROMPT,
         "max_output_tokens": 1024,
         "pricing_known": False,
+        "pricing_source": None,
         "estimated_max_cost_usd": None,
         "policy_decision": "blocked_unpriced",
         "destination_note": "Sent to OpenAI (api.openai.com)",
@@ -286,7 +288,9 @@ async def test_preview_priced_and_over_budget(
     allowed = (await client.get(url)).json()
     assert allowed["policy_decision"] == "allowed"
     assert allowed["pricing_known"] is True
-    assert allowed["estimated_max_cost_usd"] == "1.118000"  # (30 + 64 + 1024) * 1000 / 1e6
+    assert allowed["pricing_source"] == "admin"
+    # (30 + 64 + 1024) * 1000 / 1e6, + 32,000 for reasoning, which xAI's cap leaves out.
+    assert allowed["estimated_max_cost_usd"] == "33.118000"
     assert allowed["destination_note"] == "Sent to xAI (Grok) (api.x.ai)"
 
     # max_output_tokens 256: (94 + 256) * 1000 / 1e6 = 0.35 > 0.3.
@@ -504,7 +508,7 @@ async def test_usage_report_totals_breakdowns_and_unknowns(
         "end": "2026-12-01T00:00:00Z",
         "timezone": "UTC",
     }
-    assert body["actions_in_scope"] == ["inference_test"]
+    assert body["actions_in_scope"] == ["inference_test", "threat_research", "report_write"]
     assert body["guarantee"] == "local_estimate_only"
     assert body["totals"] == {
         "requests": 5,
@@ -867,3 +871,110 @@ async def test_usage_api_never_exposes_secrets(
         assert INFERENCE_PROMPT not in text, path
     dumped = json.dumps([list(r) for r in await usage_rows(db_session)], default=str)
     assert FAKE_KEY not in dumped and INFERENCE_PROMPT not in dumped
+
+
+# ── Default prices (#44) ───────────────────────────────────────────────────
+
+
+async def list_models(client: AsyncClient, db: AsyncSession, provider: str, *models: str) -> None:
+    await client.put(
+        f"/api/v1/settings/ai/providers/{provider}", json={"api_key": "sk-test-not-a-key-00000"}
+    )
+    config = await db.get(AiProviderConfig, AiProvider(provider))
+    assert config is not None
+    config.model_cache = [{"id": m, "name": m, "context_length": None} for m in models]
+    await db.commit()
+
+
+async def priced(client: AsyncClient) -> dict[tuple[str, str], dict[str, Any]]:
+    items = (await client.get(f"{BASE}/pricing")).json()["items"]
+    return {(i["provider"], i["model"]): i for i in items}
+
+
+async def test_listed_models_show_their_default_price(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await list_models(
+        client, db_session, "anthropic", "claude-sonnet-5", "claude-haiku-5-5", "claude-new"
+    )
+    items = await priced(client)
+    assert items[("anthropic", "claude-sonnet-5")] == {
+        "provider": "anthropic",
+        "model": "claude-sonnet-5",
+        "source": "default",
+        "input_usd_per_mtok": "2.000000",
+        "output_usd_per_mtok": "10.000000",
+        "updated_at": None,
+        "as_of": "2026-11-30",
+        "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+        "long_context": None,
+        "estimate_input_usd_per_mtok": None,
+        "in_use": False,
+    }
+    assert items[("anthropic", "claude-haiku-5-5")]["long_context"] == {
+        "above_tokens": 100000,
+        "input_usd_per_mtok": "0.500000",
+        "output_usd_per_mtok": "2.500000",
+    }
+    unknown = items[("anthropic", "claude-new")]
+    assert (unknown["source"], unknown["input_usd_per_mtok"]) == ("none", None)
+
+
+async def test_the_higher_estimate_for_cache_writes_is_shown(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await list_models(client, db_session, "openai", "gpt-6.2-sol", "gpt-5.4")
+    items = await priced(client)
+    sol = items[("openai", "gpt-6.2-sol")]
+    assert sol["input_usd_per_mtok"] == "2.000000"
+    assert sol["estimate_input_usd_per_mtok"] == "2.500000"
+    assert items[("openai", "gpt-5.4")]["estimate_input_usd_per_mtok"] is None
+
+
+async def test_an_admin_price_overrides_and_its_deletion_restores_the_default(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await list_models(client, db_session, "anthropic", "claude-sonnet-5")
+    put = await put_price(client, "anthropic", "claude-sonnet-5", "7")
+    assert (put["source"], put["input_usd_per_mtok"], put["as_of"]) == ("admin", "7.000000", None)
+    listed = (await priced(client))[("anthropic", "claude-sonnet-5")]
+    assert (listed["source"], listed["output_usd_per_mtok"]) == ("admin", "7.000000")
+    assert listed["updated_at"] is not None and listed["source_url"] is None
+    assert (await client.delete(f"{BASE}/pricing/anthropic/claude-sonnet-5")).status_code == 204
+    listed = (await priced(client))[("anthropic", "claude-sonnet-5")]
+    assert (listed["source"], listed["input_usd_per_mtok"]) == ("default", "2.000000")
+    # A default is not a row that can be deleted.
+    assert (await client.delete(f"{BASE}/pricing/anthropic/claude-sonnet-5")).status_code == 404
+
+
+async def test_selected_models_come_first_even_when_not_listed(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await list_models(client, db_session, "anthropic", "claude-opus-5")
+    await client.put(
+        "/api/v1/settings/ai/roles/writer",
+        json={"provider": "anthropic", "model": "claude-custom", "is_custom": True},
+    )
+    items = (await client.get(f"{BASE}/pricing")).json()["items"]
+    assert [(i["model"], i["in_use"], i["source"]) for i in items] == [
+        ("claude-custom", True, "none"),
+        ("claude-opus-5", False, "default"),
+    ]
+
+
+async def test_openrouter_models_are_not_listed_unless_used_or_priced(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await list_models(client, db_session, "openrouter", "anthropic/claude-sonnet-5")
+    assert await priced(client) == {}
+    await put_price(client, "openrouter", "anthropic/claude-sonnet-5", "3")
+    assert list(await priced(client)) == [("openrouter", "anthropic/claude-sonnet-5")]
+
+
+async def test_the_preview_uses_and_names_the_default(client: AsyncClient) -> None:
+    preview = (
+        await client.get(f"{BASE}/providers/anthropic/inference-test/preview?model=claude-opus-5")
+    ).json()
+    assert (preview["pricing_known"], preview["pricing_source"]) == (True, "default")
+    assert preview["policy_decision"] == "allowed"
+    assert preview["estimated_max_cost_usd"] == "0.026070"  # 94 x $5 + 1,024 x $25

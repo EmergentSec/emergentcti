@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from cti.schemas.ai import AiErrorCategory, AiModel
 from cti.services.ai.base import (
+    COMPLETION_TIMEOUT_SECONDS,
     AdapterUsage,
     AiAdapterError,
     AiProviderAdapter,
+    CompletionOptions,
     make_ai_error,
     parse_json,
+    parse_token_count,
+    parse_usage,
     sorted_models,
 )
 
@@ -18,6 +22,35 @@ class XAiAdapter(AiProviderAdapter):
     # confirmed from xAI's published reference when this was written (#17).
     # Switch only after verifying it, so a cap is never silently ignored.
     _MAX_TOKENS_FIELD = "max_tokens"
+
+    def _read_usage(
+        self, payload: dict[str, object], input_field: str, output_field: str
+    ) -> AdapterUsage:
+        """``completion_tokens`` is the visible text only; reasoning is billed as output.
+
+        ``total_tokens`` and ``reasoning_tokens`` each say how much there was. The
+        larger account counts; with neither, the output is unknown.
+        """
+        usage = parse_usage(payload, input_field, output_field)
+        reported = payload.get("usage")
+        if usage.output_tokens is None or not isinstance(reported, dict):
+            return AdapterUsage(usage.input_tokens, None)
+        accounts: list[int] = []
+        total = parse_token_count(reported.get("total_tokens"))
+        if total is not None and usage.input_tokens is not None:
+            accounts.append(total - usage.input_tokens)
+        details = reported.get("completion_tokens_details")
+        reasoning = (
+            parse_token_count(details.get("reasoning_tokens"))
+            if isinstance(details, dict)
+            else None
+        )
+        if reasoning is not None:
+            accounts.append(usage.output_tokens + reasoning)
+        output = max(accounts, default=None)
+        if output is not None and output < usage.output_tokens:
+            output = None
+        return AdapterUsage(usage.input_tokens, output)
 
     @staticmethod
     def _headers(api_key: str) -> dict[str, str]:
@@ -47,7 +80,11 @@ class XAiAdapter(AiProviderAdapter):
         model: str,
         prompt: str,
         max_output_tokens: int,
+        *,
+        timeout: float = COMPLETION_TIMEOUT_SECONDS,
+        options: CompletionOptions | None = None,
     ) -> AdapterUsage:
+        self._require_web_support(model, options)
         return await self._post_message(
             f"{self._BASE_URL}/chat/completions",
             headers=self._headers(api_key),
@@ -56,4 +93,5 @@ class XAiAdapter(AiProviderAdapter):
             max_output_tokens=max_output_tokens,
             input_field="prompt_tokens",
             output_field="completion_tokens",
+            timeout=timeout,
         )

@@ -27,6 +27,11 @@ export type AiErrorCategory =
   | 'model_blocked_unpriced'
   | 'sharing_forbidden'
   | 'sharing_not_approved'
+  | 'web_research_unsupported'
+  | 'web_research_restricted'
+  | 'research_not_performed'
+  | 'research_incomplete'
+  | 'model_refused'
 
 export type AiUsageSource = 'provider_reported' | 'unknown'
 export type AiCostSource = 'estimated' | 'unknown'
@@ -34,7 +39,9 @@ export type AiUnpricedModelPolicy = 'block' | 'permit'
 export type AiInferencePolicyDecision = 'allowed' | 'blocked_unpriced' | 'over_budget'
 export type AiUsageRecordStatus = 'reserved' | 'succeeded' | 'failed' | 'cancelled'
 export type AiUsageBillable = 'no' | 'yes' | 'unknown'
-export type AiAction = 'inference_test'
+export type AiAction = 'inference_test' | 'threat_research' | 'report_write'
+
+export type AiModelRole = 'research' | 'writer'
 
 export interface AiModel {
   /** Exact provider model ID. */
@@ -47,6 +54,8 @@ export interface AiModel {
 export interface AiError {
   category: AiErrorCategory
   message: string
+  /** Set when the research text, not the item, mentions a sharing marking. */
+  reason?: 'research_marking'
 }
 
 export interface AiProviderStatus {
@@ -69,10 +78,19 @@ export interface AiDefault {
   is_custom: boolean
 }
 
+export interface AiModelRoles {
+  research: AiDefault | null
+  writer: AiDefault | null
+}
+
 export interface AiSettings {
   /** Always all four providers, configured or not, in fixed order. */
   providers: AiProviderStatus[]
   default: AiDefault | null
+  /** Research (gather) and writer (report) model slots for the threat-intel pipeline. */
+  roles: AiModelRoles
+  /** Whether the research model can search the web; null when none is chosen. */
+  research_web_search: boolean | null
 }
 
 export interface AiModelList {
@@ -113,6 +131,7 @@ export interface AiInferenceTestPreview {
   content: string
   max_output_tokens: number
   pricing_known: boolean
+  pricing_source: 'admin' | 'default' | null
   estimated_max_cost_usd: string | null
   policy_decision: AiInferencePolicyDecision
   destination_note: string
@@ -223,12 +242,26 @@ export interface AiUsagePolicy {
   updated_at: string | null
 }
 
+/** Mirrors backend `AiModelPricingOut`: the effective price and where it comes from. */
 export interface AiModelPricingRow {
   provider: AiProvider
   model: string
-  input_usd_per_mtok: string
-  output_usd_per_mtok: string
+  source: 'admin' | 'default' | 'none'
+  input_usd_per_mtok: string | null
+  output_usd_per_mtok: string | null
+  /** When an admin set it. */
   updated_at: string | null
+  /** When the default was read from `source_url`. */
+  as_of: string | null
+  source_url: string | null
+  long_context: {
+    above_tokens: number
+    input_usd_per_mtok: string
+    output_usd_per_mtok: string
+  } | null
+  /** Set when estimates use another input price, because any input may be a cache write. */
+  estimate_input_usd_per_mtok: string | null
+  in_use: boolean
 }
 
 export interface AiPricingList {

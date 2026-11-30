@@ -40,11 +40,14 @@ One attachment per report in the MVP (replace = upload again).
 | ai_provider | varchar(255) null | null = unknown |
 | ai_model | varchar(255) null | null = unknown |
 | ai_generated_at | timestamp null | null = unknown |
+| ai_sources | json null | migration 015; at most 20 URLs; threat-intel pipeline only (see 2026-11-29) |
+| ai_kev | json null | migration 016; CISA KEV result; same owner and rules as ai_sources |
 | created_by_id | uuid null fk users.id ON DELETE SET NULL | |
 | created_at / updated_at | timestamp | TimestampMixin |
 
 Indexes: `published_at`, `origin`, `source_name`, `created_at`.
-Validation: `ai_*` fields must be null when `is_ai_generated` is false (422 otherwise).
+Validation: `ai_*` fields must be null when `is_ai_generated` is false (422 otherwise). `ai_sources` is in no request
+schema, so requests that send it have it ignored; a report that has it stays AI-generated (422).
 
 `report_attachments`
 | column | type | notes |
@@ -126,7 +129,8 @@ interface ReportSummary {
 interface LinkedObservable { id: string; type: string; value: string; confidence_score: number }
 interface ReportDetail extends ReportSummary {
   source_url: string | null; content: string | null; content_format: ContentFormat;
-  ai_generated_at: string | null; created_by: string | null /* username */;
+  ai_generated_at: string | null; ai_sources: string[] | null; ai_kev: AiKev | null;
+  created_by: string | null /* username */;
   attachment: ReportAttachment | null;
   observables: LinkedObservable[];   // stale/removed observables simply absent
 }

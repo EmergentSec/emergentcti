@@ -221,3 +221,53 @@ def test_adapter_hosts_name_the_destination() -> None:
         "api.openai.com",
     ]
     assert [a.host for a in (OpenRouterAdapter(), XAiAdapter())] == ["openrouter.ai", "api.x.ai"]
+
+
+# ── xAI reports reasoning outside completion_tokens (#44) ──────────────────
+
+
+@pytest.mark.parametrize(
+    ("usage", "output"),
+    [
+        # docs.x.ai chat-completions reference: 32 + 9 + 94 = 135.
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 9,
+                "total_tokens": 135,
+                "completion_tokens_details": {"reasoning_tokens": 94},
+            },
+            103,
+        ),
+        ({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 41}, 9),
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 9,
+                "completion_tokens_details": {"reasoning_tokens": 94},
+            },
+            103,
+        ),
+        # The larger of the two accounts.
+        (
+            {
+                "prompt_tokens": 32,
+                "completion_tokens": 9,
+                "total_tokens": 41,
+                "completion_tokens_details": {"reasoning_tokens": 94},
+            },
+            103,
+        ),
+        # Neither says what reasoning cost: unknown, not understated.
+        ({"prompt_tokens": 32, "completion_tokens": 9}, None),
+        ({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": "135"}, None),
+        ({"prompt_tokens": 32, "completion_tokens": "9", "total_tokens": 135}, None),
+        ({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 1}, None),
+    ],
+)
+async def test_xai_output_includes_reasoning(
+    httpx_mock: HTTPXMock, usage: dict[str, Any], output: int | None
+) -> None:
+    httpx_mock.add_response(url="https://api.x.ai/v1/chat/completions", json={"usage": usage})
+    reported = await XAiAdapter().complete(FAKE_KEY, "grok-4.7", "hello", 10)
+    assert reported == AdapterUsage(input_tokens=32, output_tokens=output)

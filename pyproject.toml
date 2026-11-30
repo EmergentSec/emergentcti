@@ -24,6 +24,7 @@ dependencies = [
     "python-multipart>=0.0.20",
     # Exact pin: parses untrusted uploads (#24). Pure Python, no JS, no rendering.
     "pypdf==6.21.4",
+    "feedparser>=6.0.0",
 ]
 
 [project.optional-dependencies]

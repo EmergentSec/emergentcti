@@ -41,7 +41,7 @@ function modelList(provider: AiModelList['provider']): AiModelList {
 /** Real QueryClient seeded with settings and two providers' model lists. */
 function setup() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  client.setQueryData(aiSettingsKey, { providers: [], default: null })
+  client.setQueryData(aiSettingsKey, { providers: [], default: null, roles: { research: null, writer: null }, research_web_search: null })
   client.setQueryData(aiModelsKey('openai'), modelList('openai'))
   client.setQueryData(aiModelsKey('anthropic'), modelList('anthropic'))
   const invalidate = vi.spyOn(client, 'invalidateQueries')
@@ -56,7 +56,7 @@ const invalidated = (client: QueryClient, key: readonly unknown[]) => client.get
 
 beforeEach(() => {
   vi.clearAllMocks()
-  api.getAiSettings.mockResolvedValue({ providers: [], default: null })
+  api.getAiSettings.mockResolvedValue({ providers: [], default: null, roles: { research: null, writer: null }, research_web_search: null })
 })
 
 afterEach(cleanup)
@@ -70,7 +70,11 @@ describe('useSaveAiKey', () => {
     await act(() => result.current.mutateAsync({ provider: 'openai', apiKey: FAKE_KEY }))
 
     expect(api.putAiProviderKey).toHaveBeenCalledWith('openai', FAKE_KEY)
-    expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([aiSettingsKey, aiModelsKey('openai')])
+    expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
+      aiSettingsKey,
+      aiPricingKey,
+      aiModelsKey('openai'),
+    ])
     expect(invalidated(client, aiSettingsKey)).toBe(true)
     expect(invalidated(client, aiModelsKey('openai'))).toBe(true)
     expect(invalidated(client, aiModelsKey('anthropic'))).toBe(false)
@@ -114,7 +118,7 @@ describe('useRemoveAiProvider', () => {
     await act(() => result.current.mutateAsync('openai'))
 
     expect(api.deleteAiProvider).toHaveBeenCalledWith('openai')
-    expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([aiSettingsKey])
+    expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([aiSettingsKey, aiPricingKey])
     expect(remove.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([aiModelsKey('openai')])
     expect(invalidated(client, aiSettingsKey)).toBe(true)
     expect(client.getQueryCache().find({ queryKey: aiModelsKey('openai'), exact: true })).toBeUndefined()

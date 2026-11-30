@@ -4,10 +4,11 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     CHAR,
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -86,8 +87,13 @@ class Report(UUIDMixin, TimestampMixin, Base):
         ),
         CheckConstraint(
             "is_ai_generated OR "
-            "(ai_provider IS NULL AND ai_model IS NULL AND ai_generated_at IS NULL)",
+            "(ai_provider IS NULL AND ai_model IS NULL AND ai_generated_at IS NULL "
+            "AND ai_sources IS NULL AND ai_kev IS NULL)",
             name="ck_reports_ai_provenance",
+        ),
+        CheckConstraint(
+            "ai_sources IS NULL OR json_array_length(ai_sources) <= 20",
+            name="ck_reports_ai_sources",
         ),
         CheckConstraint(tlp_check_sql("tlp"), name="ck_reports_tlp"),
         Index("ix_reports_published_at", "published_at"),
@@ -123,6 +129,15 @@ class Report(UUIDMixin, TimestampMixin, Base):
     ai_provider: Mapped[str | None] = mapped_column(String(255), default=None)
     ai_model: Mapped[str | None] = mapped_column(String(255), default=None)
     ai_generated_at: Mapped[datetime | None] = mapped_column(default=None)
+    # Pages the research tools returned (#44). Written by the threat-intel pipeline
+    # only; NULL = not recorded, [] = none opened or cited.
+    ai_sources: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), default=None
+    )
+    # CISA KEV as this application looked it up (#44): the pipeline's, like ai_sources.
+    ai_kev: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), default=None
+    )
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
         default=None,

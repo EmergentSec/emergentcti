@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, select, update
+from sqlalchemy.exc import IntegrityError
 
 from cti.core.config import get_settings
 from cti.core.dependencies import get_current_auth
+from cti.models.audit import AuditEvent
 from cti.models.observable import Observable, ObservableType
-from cti.models.report import Report, ReportAttachment, report_observables
+from cti.models.report import Report, ReportAttachment, ReportOrigin, report_observables
 from cti.models.user import User, UserRole
+from cti.schemas.report import ReportCreate, ReportUpdate
 from cti.services import report_service, retention
 
 if TYPE_CHECKING:
@@ -537,3 +542,208 @@ async def test_anonymous_requests_are_401(
 ) -> None:
     response = await anonymous_client.request(method, path, **kwargs)
     assert response.status_code == 401
+
+
+# ── ai_sources is written by the threat-intel pipeline only (#44) ──────────
+
+AI = {"title": "Generated", "origin": "internal", "is_ai_generated": True}
+FORGED = ["https://evil.example/"]
+
+
+async def stored_sources(db: AsyncSession, report_id: str) -> Any:
+    return await db.scalar(
+        select(Report.__table__.c.ai_sources).where(Report.__table__.c.id == uuid.UUID(report_id))
+    )
+
+
+async def with_sources(db: AsyncSession, report_id: str, sources: list[str]) -> None:
+    await db.execute(
+        update(Report).where(Report.id == uuid.UUID(report_id)).values(ai_sources=sources)
+    )
+    await db.commit()
+
+
+async def test_create_ignores_ai_sources(client: AsyncClient, db_session: AsyncSession) -> None:
+    """Ignored like every unknown field, not rejected."""
+    created = await create_report(client, **AI, ai_sources=FORGED, not_a_field=1)
+    assert created["ai_sources"] is None
+    assert await stored_sources(db_session, created["id"]) is None
+
+
+@pytest.mark.parametrize("sent", [FORGED, [], None])
+async def test_edits_never_change_ai_sources(
+    client: AsyncClient, db_session: AsyncSession, sent: Any
+) -> None:
+    created = await create_report(client, **AI)
+    await with_sources(db_session, created["id"], ["https://vendor.example/"])
+    response = await client.patch(
+        f"{REPORTS}/{created['id']}", json={"content": "Edited", "ai_sources": sent}
+    )
+    assert response.status_code == 200
+    assert response.json()["content"] == "Edited"
+    assert response.json()["ai_sources"] == ["https://vendor.example/"]
+    event = (
+        await db_session.scalars(select(AuditEvent).where(AuditEvent.action == "report.update"))
+    ).one()
+    assert event.summary["changed_fields"] == ["content"]
+
+
+async def test_a_report_with_recorded_sources_stays_ai_generated(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    created = await create_report(client, **AI)
+    for sources in ([], ["https://vendor.example/"]):
+        await with_sources(db_session, created["id"], sources)
+        response = await client.patch(
+            f"{REPORTS}/{created['id']}", json={"is_ai_generated": False}
+        )
+        assert response.status_code == 422
+        assert "sources" in response.json()["detail"]
+    assert await stored_sources(db_session, created["id"]) == ["https://vendor.example/"]
+
+
+async def test_lists_do_not_carry_ai_sources(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    created = await create_report(client, **AI)
+    await with_sources(db_session, created["id"], ["https://vendor.example/"])
+    listed = await client.get(REPORTS)
+    assert "vendor.example" not in listed.text
+
+
+async def test_api_keys_never_see_the_sources_of_a_red_report(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    created = await create_report(client, **AI)
+    await with_sources(db_session, created["id"], ["https://vendor.example/"])
+    await db_session.execute(
+        update(Report).where(Report.id == uuid.UUID(created["id"])).values(tlp="red")
+    )
+    await db_session.commit()
+    for response in (
+        await client.get(f"{REPORTS}/{created['id']}"),
+        await client.patch(f"{REPORTS}/{created['id']}", json={"title": "x"}),
+    ):
+        assert response.status_code >= 400
+        assert "vendor.example" not in response.text
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"is_ai_generated": False, "ai_sources": []},
+        {"is_ai_generated": True, "ai_sources": ["https://x.example/"] * 21},
+    ],
+)
+async def test_the_database_refuses_impossible_sources(
+    db_session: AsyncSession, values: dict[str, Any]
+) -> None:
+    db_session.add(Report(title="x", origin=ReportOrigin.INTERNAL, **values))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+def test_only_the_pipeline_passes_ai_sources() -> None:
+    src = Path(__file__).resolve().parents[2] / "src"
+    files = [p for p in src.rglob("*.py") if "ai_sources" in p.read_text()]
+    users = {p.relative_to(src).as_posix() for p in files}
+    assert users == {
+        "cti/api/v1/reports.py",  # Returned in the detail.
+        "cti/models/report.py",
+        "cti/schemas/report.py",  # ReportDetail only.
+        "cti/services/report_service.py",
+        "cti/services/threat_intel/pipeline.py",
+    }
+    assert "ai_sources" not in ReportCreate.model_fields
+    assert "ai_sources" not in ReportUpdate.model_fields
+
+
+# ── ai_kev has the same owner (#44) ────────────────────────────────────────
+
+KEV = {
+    "status": "listed",
+    "catalog_version": "2026.11.27",
+    "date_released": "2026-11-27T18:03:12Z",
+    "fetched_at": "2026-11-30T12:00:00Z",
+    "omitted": 0,
+    "results": [
+        {
+            "cve": "CVE-2026-11111",
+            "status": "listed",
+            "date_added": "2026-11-27",
+            "due_date": "2026-12-18",
+            "ransomware": "Known",
+        }
+    ],
+}
+FORGED_KEV = {**KEV, "status": "not_listed"}
+
+
+async def with_kev(db: AsyncSession, report_id: str, value: dict[str, Any]) -> None:
+    await db.execute(update(Report).where(Report.id == uuid.UUID(report_id)).values(ai_kev=value))
+    await db.commit()
+
+
+async def test_create_ignores_ai_kev(client: AsyncClient, db_session: AsyncSession) -> None:
+    created = await create_report(client, **AI, ai_kev=FORGED_KEV)
+    assert created["ai_kev"] is None
+    stored = await db_session.scalar(select(Report.__table__.c.ai_kev))
+    assert stored is None
+
+
+@pytest.mark.parametrize("sent", [FORGED_KEV, {}, None])
+async def test_edits_never_change_ai_kev(
+    client: AsyncClient, db_session: AsyncSession, sent: Any
+) -> None:
+    created = await create_report(client, **AI)
+    await with_kev(db_session, created["id"], KEV)
+    response = await client.patch(
+        f"{REPORTS}/{created['id']}", json={"content": "Edited", "ai_kev": sent}
+    )
+    assert response.status_code == 200
+    assert response.json()["ai_kev"] == KEV
+
+
+async def test_a_report_with_a_kev_result_stays_ai_generated(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    created = await create_report(client, **AI)
+    await with_kev(db_session, created["id"], KEV)
+    response = await client.patch(f"{REPORTS}/{created['id']}", json={"is_ai_generated": False})
+    assert response.status_code == 422
+
+
+async def test_the_database_refuses_a_kev_result_on_a_human_report(
+    db_session: AsyncSession,
+) -> None:
+    db_session.add(Report(title="x", origin=ReportOrigin.INTERNAL, ai_kev=KEV))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+
+async def test_api_keys_never_see_the_kev_result_of_a_red_report(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    created = await create_report(client, **AI)
+    await with_kev(db_session, created["id"], KEV)
+    await db_session.execute(
+        update(Report).where(Report.id == uuid.UUID(created["id"])).values(tlp="red")
+    )
+    await db_session.commit()
+    response = await client.get(f"{REPORTS}/{created['id']}")
+    assert response.status_code >= 400 and "CVE-2026-11111" not in response.text
+
+
+def test_only_the_pipeline_passes_ai_kev() -> None:
+    src = Path(__file__).resolve().parents[2] / "src"
+    files = [p for p in src.rglob("*.py") if "ai_kev" in p.read_text()]
+    assert {p.relative_to(src).as_posix() for p in files} == {
+        "cti/api/v1/reports.py",
+        "cti/models/report.py",
+        "cti/schemas/report.py",
+        "cti/services/report_service.py",
+        "cti/services/threat_intel/pipeline.py",
+    }
+    assert "ai_kev" not in {*ReportCreate.model_fields, *ReportUpdate.model_fields}

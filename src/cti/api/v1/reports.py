@@ -23,6 +23,7 @@ from cti.models.tlp import Tlp
 from cti.models.user import User
 from cti.schemas.observable import TagsUpdate
 from cti.schemas.report import (
+    AiKev,
     ExtractionPreview,
     ImportRequest,
     ImportResult,
@@ -137,6 +138,8 @@ def report_to_detail(
         content=report.content,
         content_format=report.content_format,
         ai_generated_at=report.ai_generated_at,
+        ai_sources=report.ai_sources,
+        ai_kev=None if report.ai_kev is None else AiKev.model_validate(report.ai_kev),
         created_by=report.created_by.username if report.created_by is not None else None,
         attachment=(
             ReportAttachmentSchema.model_validate(report.attachment)

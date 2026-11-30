@@ -145,11 +145,33 @@ class ReportSummary(BaseModel):
     updated_at: datetime
 
 
+class KevResult(BaseModel):
+    cve: str
+    status: Literal["listed", "not_listed", "not_checked"]
+    date_added: str | None
+    due_date: str | None
+    ransomware: Literal["Known", "Unknown"] | None
+
+
+class AiKev(BaseModel):
+    """CISA KEV as this application looked it up when the report was generated."""
+
+    status: Literal["listed", "not_listed", "not_checked", "no_cve"]
+    catalog_version: str | None
+    date_released: str | None
+    fetched_at: str | None
+    #: CVE ids beyond the limit, which were not looked up.
+    omitted: int
+    results: list[KevResult]
+
+
 class ReportDetail(ReportSummary):
     source_url: str | None
     content: str | None
     content_format: ContentFormat
     ai_generated_at: datetime | None
+    ai_sources: list[str] | None
+    ai_kev: AiKev | None
     created_by: str | None
     attachment: ReportAttachment | None
     observables: list[LinkedObservable]

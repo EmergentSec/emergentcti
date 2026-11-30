@@ -38,7 +38,30 @@ export interface LinkedObservable {
   confidence_score: number
 }
 
+export interface KevResult {
+  cve: string
+  status: 'listed' | 'not_listed' | 'not_checked'
+  date_added: string | null
+  due_date: string | null
+  ransomware: 'Known' | 'Unknown' | null
+}
+
+/** CISA KEV as the server looked it up when the report was generated. */
+export interface AiKev {
+  status: 'listed' | 'not_listed' | 'not_checked' | 'no_cve'
+  catalog_version: string | null
+  date_released: string | null
+  fetched_at: string | null
+  /** CVE ids beyond the limit, which were not looked up. */
+  omitted: number
+  results: KevResult[]
+}
+
 export interface ReportDetail extends ReportSummary {
+  /** Pages the research tools returned; null when not recorded. Server-written only. */
+  ai_sources: string[] | null
+  /** Null when not recorded. Server-written only. */
+  ai_kev: AiKev | null
   source_url: string | null
   content: string | null
   content_format: ContentFormat

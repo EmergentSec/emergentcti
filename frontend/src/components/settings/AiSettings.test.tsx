@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, type AxiosResponse } from 'axios'
 import { AiSettings } from './AiSettings'
+import { RESEARCH_MODEL_UNSUPPORTED } from '@/lib/aiCopy'
 import * as aiApi from '@/api/ai'
 import { AI_ERROR_MESSAGES } from '@/lib/aiErrors'
 import type { AiModelList, AiProviderStatus, AiSettings as AiSettingsData } from '@/types/ai'
@@ -37,6 +38,7 @@ vi.mock('@/hooks/useAiUsage', () => ({
   useDeleteAiPricingRow: () => ({ mutate: vi.fn(), isPending: false }),
   useAiInferenceTestPreview: (...args: unknown[]) => mockPreview(...args),
   invalidateAiSpendQueries: vi.fn(),
+  aiPricingKey: ['ai-pricing'],
 }))
 
 const mockToast = vi.fn()
@@ -71,6 +73,8 @@ function settings(overrides: Partial<AiSettingsData> = {}): AiSettingsData {
       provider('xai', 'xAI (Grok)'),
     ],
     default: null,
+    roles: { research: null, writer: null },
+    research_web_search: null,
     ...overrides,
   }
 }
@@ -134,7 +138,9 @@ describe('AiSettings', () => {
   it('discloses that providers are external paid services and nothing is sent automatically', async () => {
     renderPage()
     expect(screen.getByText('AI providers are external, paid services')).toBeTruthy()
-    expect(screen.getByText(/Nothing is sent to a provider until a future feature asks you to/)).toBeTruthy()
+    expect(
+      screen.getByText(/research and report writing send only the prompts you\s+explicitly start/i),
+    ).toBeTruthy()
     await screen.findByRole('region', { name: 'Anthropic' })
   })
 
@@ -389,7 +395,7 @@ describe('AiSettings', () => {
     const dialog = screen.getByRole('dialog', { name: 'Send a test prompt?' })
     const send = within(dialog).getByRole('button', { name: 'Send test prompt' }) as HTMLButtonElement
     expect(send.disabled).toBe(true)
-    expect(within(dialog).getByText(/no local pricing row/)).toBeTruthy()
+    expect(within(dialog).getByText(/no known pricing/)).toBeTruthy()
   })
 
   it('disables inference confirm when the preview says over budget', async () => {
@@ -602,5 +608,23 @@ describe('AiSettings default draft sync', () => {
 
     expect(within(section).getByRole('button', { name: /claude-beta-20260201/ })).toBeTruthy()
     expect(button(section, 'Save default').disabled).toBe(false)
+  })
+})
+
+describe('research model without web search', () => {
+  const research = { provider: 'anthropic' as const, model: 'claude-old', is_custom: true }
+
+  it.each([
+    [false, 1],
+    [true, 0],
+  ])('is said next to the research model only (supported: %s)', async (supported, count) => {
+    api.getAiSettings.mockResolvedValue(
+      settings({ roles: { research, writer: research }, research_web_search: supported }),
+    )
+    renderPage()
+    const section = await screen.findByRole('region', { name: 'Research model' })
+    expect(within(section).queryAllByText(RESEARCH_MODEL_UNSUPPORTED)).toHaveLength(count)
+    const writer = screen.getByRole('region', { name: 'Writer model' })
+    expect(within(writer).queryByText(RESEARCH_MODEL_UNSUPPORTED)).toBeNull()
   })
 })

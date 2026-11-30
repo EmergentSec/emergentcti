@@ -97,7 +97,11 @@ export function AiGuardrailsForm() {
           <h3 id="ai-guardrails-title" className="text-base font-semibold text-foreground">
             Spending guardrails
           </h3>
-          <p className="mt-1 text-sm text-muted-foreground">Local operational limits for billable inference tests.</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Local operational limits for every billable request: connection tests, threat research and report
+            writing. A connection test never asks for more than 1,024 output tokens. What research reserves for web
+            searches is an allowance, not a limit.
+          </p>
         </div>
 
         <p className="flex items-start gap-2 rounded-lg border border-warning bg-warning-soft px-3 py-2 text-sm text-warning-ink">
@@ -152,10 +156,16 @@ export function AiGuardrailsForm() {
               />
             </div>
 
+            <p className="text-xs text-muted-foreground">
+              Thinking counts toward max output tokens. The default is 16,000; above about 20,000, a report can time
+              out first (300 seconds per request).
+            </p>
+
             <fieldset className="space-y-2">
               <legend className="text-sm font-medium text-foreground">Unpriced models</legend>
               <p className="text-xs text-muted-foreground">
-                When no local pricing row exists, block the request or permit it with a conservative reservation.
+                When a model has no default price and no admin has set one, block the request or permit it with an
+                unknown cost.
               </p>
               <div className="flex flex-col gap-2 sm:flex-row sm:gap-6">
                 <label className="flex cursor-pointer items-center gap-2 text-sm">
