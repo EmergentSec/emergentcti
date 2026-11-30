@@ -65,4 +65,6 @@ class FeedResearch:
     text: str = field(repr=False)
     #: From the provider's tool results, never from what the model wrote.
     sources: tuple[str, ...] = field(repr=False)
+    #: The server's own KEV result, as sent (JSON).
+    kev: str = field(repr=False)
     seal: str = field(repr=False)

@@ -77,6 +77,17 @@ async def setup_db() -> AsyncGenerator[None, None]:
     await _run_script(drop)
 
 
+@pytest.fixture(autouse=True)
+def no_kev_download() -> Generator[None, None, None]:
+    """No test reaches CISA: the KEV lookup starts with nothing and does not retry."""
+    from cti.services.threat_intel import kev
+    from tests.kev_helpers import use_no_catalog
+
+    use_no_catalog()
+    yield
+    kev.reset()
+
+
 @pytest.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
     """Provide a test database session."""

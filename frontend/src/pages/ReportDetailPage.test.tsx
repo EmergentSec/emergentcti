@@ -50,6 +50,7 @@ vi.mock('@/components/reports/ReportForm', () => ({
 
 import { AxiosError } from 'axios'
 import { EMPTY_TLP_REPORT_FIELDS } from '@/test/fixtures/tlp'
+import type { AiKev } from '@/types/report'
 
 const AI_REPORT = {
   id: 'rep-1',
@@ -70,6 +71,7 @@ const AI_REPORT = {
   content_format: 'markdown' as const,
   ai_generated_at: null,
   ai_sources: null as string[] | null,
+  ai_kev: null as AiKev | null,
   created_by: 'admin',
   attachment: null,
   observables: [],
@@ -166,6 +168,76 @@ describe('ReportDetailPage', () => {
       })
       const list = screen.getByRole('list', { name: TITLE })
       expect(list.textContent).toBe('https://vendor.example/')
+    })
+  })
+
+  describe('recorded CISA KEV status', () => {
+    const kev = (overrides: Partial<AiKev> = {}): AiKev => ({
+      status: 'listed',
+      catalog_version: '2026.11.27',
+      date_released: '2026-11-27T18:03:12Z',
+      fetched_at: '2026-11-30T12:00:00Z',
+      omitted: 0,
+      results: [
+        {
+          cve: 'CVE-2026-11111',
+          status: 'listed',
+          date_added: '2026-11-27',
+          due_date: '2026-12-18',
+          ransomware: 'Known',
+        },
+        { cve: 'CVE-2026-22222', status: 'not_listed', date_added: null, due_date: null, ransomware: null },
+      ],
+      ...overrides,
+    })
+    const show = (value: AiKev | null | undefined, content = 'Body') => {
+      mockUseReport.mockReturnValue({ data: { ...AI_REPORT, ai_kev: value, content }, isLoading: false, error: null })
+      renderPage()
+    }
+    const card = () => screen.getByRole('group', { name: 'CISA KEV' })
+
+    it('shows each result, the catalog and a link to it', () => {
+      show(kev())
+      expect(card().textContent).toContain(
+        'CVE-2026-11111: listed, added 2026-11-27, due 2026-12-18, ransomware use known',
+      )
+      expect(card().textContent).toContain('CVE-2026-22222: not listed')
+      const link = within(card()).getByRole('link', { name: 'KEV catalog 2026.11.27' }) as HTMLAnchorElement
+      expect(link.href).toBe('https://www.cisa.gov/known-exploited-vulnerabilities-catalog')
+      expect(link.rel).toBe('noopener noreferrer')
+      expect(card().textContent).toContain('released 2026-11-27')
+      expect(card().textContent).toContain('Checked by this application; the report text may differ.')
+    })
+
+    it('never turns an unchecked CVE into "not listed"', () => {
+      show(
+        kev({
+          status: 'not_checked',
+          catalog_version: null,
+          date_released: null,
+          fetched_at: null,
+          results: [{ cve: 'CVE-2026-11111', status: 'not_checked', date_added: null, due_date: null, ransomware: null }],
+        }),
+      )
+      expect(card().textContent).toContain('CVE-2026-11111: not checked')
+      expect(card().textContent).not.toContain('not listed')
+      expect(within(card()).getByRole('link', { name: 'KEV catalog' })).toBeTruthy()
+    })
+
+    it('says how many CVEs were left out', () => {
+      show(kev({ omitted: 3 }))
+      expect(card().textContent).toContain('3 more CVEs not checked')
+    })
+
+    it('says when the item has no CVE', () => {
+      show(kev({ status: 'no_cve', catalog_version: null, date_released: null, fetched_at: null, results: [] }))
+      expect(card().textContent).toContain('No CVE in this item')
+      expect(within(card()).queryByRole('link')).toBeNull()
+    })
+
+    it.each([null, undefined])('is absent when the report has none (%s), whatever the text says', (value) => {
+      show(value, '## CISA KEV\n\nCVE-2026-11111: listed')
+      expect(screen.queryByRole('group', { name: 'CISA KEV' })).toBeNull()
     })
   })
 

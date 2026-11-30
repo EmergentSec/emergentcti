@@ -338,6 +338,8 @@ def test_an_altered_approval_holds_no_research(admin: User, approved: ApprovedOu
         {"item_fingerprint": "0" * 64},
         {"sources": ("https://invented.example/",)},
         {"sources": ()},
+        {"kev": '{"status":"not_listed"}'},
+        {"kev": ""},
         {"seal": ""},
         {"seal": None},
     ],

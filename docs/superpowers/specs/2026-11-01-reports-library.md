@@ -41,6 +41,7 @@ One attachment per report in the MVP (replace = upload again).
 | ai_model | varchar(255) null | null = unknown |
 | ai_generated_at | timestamp null | null = unknown |
 | ai_sources | json null | migration 015; at most 20 URLs; threat-intel pipeline only (see 2026-11-29) |
+| ai_kev | json null | migration 016; CISA KEV result; same owner and rules as ai_sources |
 | created_by_id | uuid null fk users.id ON DELETE SET NULL | |
 | created_at / updated_at | timestamp | TimestampMixin |
 
@@ -128,7 +129,7 @@ interface ReportSummary {
 interface LinkedObservable { id: string; type: string; value: string; confidence_score: number }
 interface ReportDetail extends ReportSummary {
   source_url: string | null; content: string | null; content_format: ContentFormat;
-  ai_generated_at: string | null; ai_sources: string[] | null;
+  ai_generated_at: string | null; ai_sources: string[] | null; ai_kev: AiKev | null;
   created_by: string | null /* username */;
   attachment: ReportAttachment | null;
   observables: LinkedObservable[];   // stale/removed observables simply absent

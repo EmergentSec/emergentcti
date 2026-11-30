@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import re
@@ -34,6 +35,7 @@ from cti.schemas.report import ReportCreate
 from cti.services import ai_settings_service, audit, report_service
 from cti.services.ai import feed_text, gateway, outbound
 from cti.services.ai.base import make_ai_error
+from cti.services.threat_intel import kev
 from cti.services.threat_intel.feed_aggregator import (
     FeedAggregationCancelledError,
     FeedAggregator,
@@ -86,6 +88,8 @@ class GenerateReportResult:
     report_id: uuid.UUID
     item_id: uuid.UUID
     title: str
+    #: The item's KEV status; for the audit log.
+    kev_status: str
 
 
 class ThreatIntelError(Exception):
@@ -557,6 +561,13 @@ async def generate_report(
             },
         )
 
+    candidate = await db.get(ThreatIntelItem, item_id)
+    if candidate is not None and kev.cve_ids(
+        candidate.cve_id, candidate.title, candidate.description
+    ):
+        await db.commit()  # Hold no transaction while CISA is asked.
+        await kev.refresh()
+
     request = request_audit(AiAction.THREAT_RESEARCH, research_sel)
     research_approval = await _approved(
         db,
@@ -615,7 +626,14 @@ async def generate_report(
         raise ThreatIntelError(
             502, "The model's report could not be saved.", "invalid_report"
         ) from None
+    ai_kev = json.loads(research.kev)
     report = await report_service.create_report(
-        db, create, created_by_id=created_by_id, ai_sources=research.sources
+        db,
+        create,
+        created_by_id=created_by_id,
+        ai_sources=research.sources,
+        ai_kev=ai_kev,
     )
-    return GenerateReportResult(report_id=report.id, item_id=item_id, title=report.title)
+    return GenerateReportResult(
+        report_id=report.id, item_id=item_id, title=report.title, kev_status=ai_kev["status"]
+    )

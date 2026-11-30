@@ -90,6 +90,10 @@ _DELIMITER_PATTERN = re.compile(
     r"(?i)(?<!<)<{2,}+\s*(?:BEGIN|END)[\s_-]*UNTRUSTED[\s_-]*CTI[\s_-]*DATA"
     r"(?:[\s_:-]*[a-f0-9]+)?\s*>{0,3}"
 )
+#: The server's own block: no untrusted text may name it.
+_SERVER_BLOCK_PATTERN = re.compile(
+    r"(?i)<{0,3}\s{0,3}(?:(?:BEGIN|END)[\s_-]*)?SERVER[\s_-]*VERIFIED[\s_-]*KEV\s{0,3}>{0,3}"
+)
 _PEM_PATTERN = re.compile(
     r"-----BEGIN (?P<label>[A-Z0-9 ]*PRIVATE KEY)-----"
     r".*?(?:-----END (?P=label)-----|\Z)",
@@ -180,7 +184,10 @@ def _require_interactive_user(auth: AuthSubject) -> None:
 
 
 def _neutralize_delimiters(value: str) -> str:
-    return _DELIMITER_PATTERN.sub(_NEUTRALIZED_DELIMITER, unicodedata.normalize("NFKC", value))
+    value = unicodedata.normalize("NFKC", value)
+    for pattern in (_DELIMITER_PATTERN, _SERVER_BLOCK_PATTERN):
+        value = pattern.sub(_NEUTRALIZED_DELIMITER, value)
+    return value
 
 
 def _redact(value: str) -> tuple[str, int]:
@@ -384,6 +391,7 @@ def _research_is_sealed(research: object) -> bool:
             research.item_fingerprint,
             research.text,
             list(research.sources),
+            research.kev,
         )
     except (AttributeError, TypeError, ValueError):
         return False
@@ -771,8 +779,10 @@ def _send_time_marking(item: ThreatIntelItem) -> Tlp | None:
     return tightest(feed_item_marking(item.tlp, *texts), feed_item_marking(configured))
 
 
-async def _shareable_feed_payload(db: AsyncSession, item_id: uuid.UUID) -> dict[str, Any]:
-    """The item's current row, gated by TLP, as a bounded and redacted payload."""
+async def _shareable_feed_item(
+    db: AsyncSession, item_id: uuid.UUID
+) -> tuple[ThreatIntelItem, dict[str, Any]]:
+    """The item's current row, gated by TLP, and its bounded and redacted payload."""
     item = await db.scalar(
         select(ThreatIntelItem)
         .where(ThreatIntelItem.id == item_id)
@@ -788,7 +798,31 @@ async def _shareable_feed_payload(db: AsyncSession, item_id: uuid.UUID) -> dict[
     tlp = await asyncio.to_thread(_send_time_marking, snapshot)
     if not is_shareable(tlp, EXTERNAL_AI):
         raise SharingForbiddenError
-    return await asyncio.to_thread(_feed_payload, snapshot, tlp)
+    return snapshot, await asyncio.to_thread(_feed_payload, snapshot, tlp)
+
+
+async def _shareable_feed_payload(db: AsyncSession, item_id: uuid.UUID) -> dict[str, Any]:
+    return (await _shareable_feed_item(db, item_id))[1]
+
+
+# ── The server's KEV result ──
+
+_KEV_BEGIN = "<<<BEGIN_SERVER_VERIFIED_KEV>>>"
+_KEV_END = "<<<END_SERVER_VERIFIED_KEV>>>"
+
+
+async def _kev_facts(item: ThreatIntelItem) -> str:
+    """Looked up here from the stored item, so no caller can supply it. One line."""
+    # Late: the package imports the pipeline, which imports this module.
+    from cti.services.threat_intel import kev
+
+    cves = await asyncio.to_thread(kev.cve_ids, item.cve_id, item.title, item.description)
+    return _payload_json(await kev.check(cves))
+
+
+def _kev_of(content: str) -> str:
+    """The KEV line of a feed prompt: only the server writes before the data blocks."""
+    return content.split(f"{_KEV_BEGIN}\n", 1)[1].split("\n", 1)[0]
 
 
 def _fingerprint(payload: dict[str, Any]) -> str:
@@ -826,10 +860,12 @@ def _approve_feed(
     model: str,
     item_id: uuid.UUID,
     instructions: str,
+    kev: str,
     payloads: Sequence[dict[str, Any]],
 ) -> ApprovedOutbound:
     content = (
-        f"{instructions}\n\nToday's date (UTC): {_utcnow():%Y-%m-%d}\n\n{_render_content(payloads)}"
+        f"{instructions}\n\nToday's date (UTC): {_utcnow():%Y-%m-%d}\n\n"
+        f"{_KEV_BEGIN}\n{kev}\n{_KEV_END}\n\n{_render_content(payloads)}"
     )
     web_tools = stage == _STAGE_RESEARCH
     return _seal_approval(
@@ -865,11 +901,18 @@ async def approve_feed_research(
     :class:`SharingNotApprovedError` (API key or non-admin).
     """
     await _require_current_admin(db, auth)
-    payload = await _shareable_feed_payload(db, item_id)
+    item, payload = await _shareable_feed_item(db, item_id)
     if payload["tlp"] != marking_key(Tlp.CLEAR):
         raise WebResearchRestrictedError
     return _approve_feed(
-        auth, _STAGE_RESEARCH, provider, model, item_id, _skill(_RESEARCH_SKILL), [payload]
+        auth,
+        _STAGE_RESEARCH,
+        provider,
+        model,
+        item_id,
+        _skill(_RESEARCH_SKILL),
+        await _kev_facts(item),
+        [payload],
     )
 
 
@@ -906,12 +949,14 @@ def feed_research(
         raise SharingNotApprovedError
     actor_id = _actor_id(auth)
     fingerprint = _content_fingerprint(approved.content)
+    kev = _kev_of(approved.content)
     return FeedResearch(
         actor_id=actor_id,
         item_id=uuid.UUID(item_id),
         item_fingerprint=fingerprint,
         text=text,
         sources=web.sources,
+        kev=kev,
         seal=_seal(
             "research",
             actor_id,
@@ -919,6 +964,7 @@ def feed_research(
             fingerprint,
             text,
             list(web.sources),
+            kev,
         ),
     )
 
@@ -995,5 +1041,6 @@ async def approve_feed_writer(
         model,
         research.item_id,
         f"{_skill(_WRITER_SKILL)}\n\nenvironment: {environment}",
+        research.kev,
         [payload, research_payload],
     )

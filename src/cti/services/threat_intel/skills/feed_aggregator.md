@@ -46,5 +46,5 @@ with honest framing. Partial digests that name their gaps are successes.
 
 - Prefer primary sources (vendor advisories, CSAF/CVRF, NVD, CISA KEV).
 - Do not invent CVE details, IOCs, or detections.
-- Check each CVE against KEV individually (`kev_check`).
+- Check each CVE against KEV individually.
 - Defender altitude only — no exploit recipes.

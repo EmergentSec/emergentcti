@@ -4,7 +4,7 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     CHAR,
@@ -88,7 +88,7 @@ class Report(UUIDMixin, TimestampMixin, Base):
         CheckConstraint(
             "is_ai_generated OR "
             "(ai_provider IS NULL AND ai_model IS NULL AND ai_generated_at IS NULL "
-            "AND ai_sources IS NULL)",
+            "AND ai_sources IS NULL AND ai_kev IS NULL)",
             name="ck_reports_ai_provenance",
         ),
         CheckConstraint(
@@ -132,6 +132,10 @@ class Report(UUIDMixin, TimestampMixin, Base):
     # Pages the research tools returned (#44). Written by the threat-intel pipeline
     # only; NULL = not recorded, [] = none opened or cited.
     ai_sources: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), default=None
+    )
+    # CISA KEV as this application looked it up (#44): the pipeline's, like ai_sources.
+    ai_kev: Mapped[dict[str, Any] | None] = mapped_column(
         JSON(none_as_null=True), default=None
     )
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(

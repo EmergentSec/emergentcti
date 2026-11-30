@@ -192,7 +192,7 @@ async def generate_report(
             action=_GENERATE,
             resource_type="threat_intel",
             resource_id=result.report_id,
-            summary={"item_id": str(result.item_id)},
+            summary={"item_id": str(result.item_id), "kev": result.kev_status},
         )
         await db.commit()
     except (ai_settings_service.AiSettingsServiceError, gateway.GatewayRejectionError) as exc:

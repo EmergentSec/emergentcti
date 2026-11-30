@@ -48,7 +48,7 @@ import { IndicatorImportReview } from '@/components/reports/IndicatorImportRevie
 import { formatDate, typeLabels } from '@/lib/utils'
 import { apiErrorMessage } from '@/lib/apiError'
 import { entityDetailPath } from '@/lib/safeAppPath'
-import type { ReportCreate } from '@/types/report'
+import type { AiKev, KevResult, ReportCreate } from '@/types/report'
 import type { ExtractionPreview } from '@/types/reportIocExtraction'
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
@@ -57,6 +57,57 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+const KEV_CATALOG_URL = 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog'
+
+function kevLine(result: KevResult): string {
+  if (result.status === 'not_checked') return `${result.cve}: not checked`
+  if (result.status === 'not_listed') return `${result.cve}: not listed`
+  const details = [
+    result.date_added && `added ${result.date_added}`,
+    result.due_date && `due ${result.due_date}`,
+    result.ransomware && `ransomware use ${result.ransomware.toLowerCase()}`,
+  ].filter(Boolean)
+  return [`${result.cve}: listed`, ...details].join(', ')
+}
+
+/** Looked up by the server when the report was generated, never taken from the report's text. */
+function AiKevStatus({ kev }: { kev: AiKev }) {
+  return (
+    <div role="group" aria-labelledby="ai-kev-title" className="mt-3">
+      <p id="ai-kev-title" className="text-xs text-muted-foreground">
+        CISA KEV
+      </p>
+      {kev.status === 'no_cve' ? (
+        <p className="text-sm">No CVE in this item</p>
+      ) : (
+        <>
+          <ul className="mt-1 space-y-1 text-sm">
+            {kev.results.map((result) => (
+              <li key={result.cve} className={result.status === 'listed' ? 'font-medium text-destructive' : undefined}>
+                {kevLine(result)}
+              </li>
+            ))}
+            {kev.omitted > 0 && <li>{`${kev.omitted} more CVEs not checked`}</li>}
+          </ul>
+          <p className="mt-1 text-xs text-muted-foreground">
+            <a
+              href={KEV_CATALOG_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-primary underline-offset-2 hover:underline"
+            >
+              {kev.catalog_version ? `KEV catalog ${kev.catalog_version}` : 'KEV catalog'}
+            </a>
+            {kev.date_released && `, released ${kev.date_released.slice(0, 10)}`}
+            {kev.fetched_at && `, downloaded ${formatDate(kev.fetched_at)}`}
+            . Checked by this application; the report text may differ.
+          </p>
+        </>
+      )}
+    </div>
+  )
 }
 
 /** Recorded by the server from the research tools' results, never from the report's text. */
@@ -387,6 +438,7 @@ export default function ReportDetailPage() {
                   </dd>
                 </div>
               </dl>
+              {report.ai_kev && <AiKevStatus kev={report.ai_kev} />}
               {report.ai_sources && <AiSources sources={report.ai_sources} />}
             </div>
           )}

@@ -20,6 +20,7 @@ const baseReport: ReportDetail = {
   ai_model: null,
   ai_generated_at: null,
   ai_sources: null,
+  ai_kev: null,
   tlp: 'red',
   tags: [],
   has_attachment: false,

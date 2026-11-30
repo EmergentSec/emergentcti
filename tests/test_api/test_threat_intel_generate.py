@@ -32,8 +32,9 @@ from cti.services.ai.base import (
     WebActivity,
     make_ai_error,
 )
-from cti.services.threat_intel import feed_config, pipeline
+from cti.services.threat_intel import feed_config, kev, pipeline
 from tests.approval_helpers import TEST_WEB
+from tests.kev_helpers import LISTED, NOT_LISTED, use_catalog
 from tests.policy_helpers import non_admin_client
 
 if TYPE_CHECKING:
@@ -1233,3 +1234,85 @@ async def test_what_the_model_writes_never_reaches_the_stored_sources(
     [report] = await rows(db_session, Report)
     assert report.ai_sources == ["https://vendor.example/advisory"]
     assert forged.rstrip() in report.content
+
+
+# ── CISA KEV ───────────────────────────────────────────────────────────────
+
+
+async def with_cve(db: AsyncSession, item: ThreatIntelItem, cve: str | None) -> None:
+    item.cve_id = cve
+    item.title = "An advisory"
+    item.link = None
+    await db.commit()
+
+
+@pytest.mark.parametrize(
+    ("cve", "catalog", "status"),
+    [
+        (LISTED, True, "listed"),
+        (NOT_LISTED, True, "not_listed"),
+        (LISTED, False, "not_checked"),
+        (None, True, "no_cve"),
+    ],
+)
+async def test_the_report_records_the_kev_result(
+    admin, db_session, configured, item, adapter, cve, catalog, status
+) -> None:
+    await with_cve(db_session, item, cve)
+    if catalog:
+        use_catalog()
+    response = await admin.post(URL, json=body(item))
+    assert response.status_code == 200, response.text
+    [report] = await rows(db_session, Report)
+    assert report.ai_kev["status"] == status
+    detail = (await admin.get(f"/api/v1/reports/{report.id}")).json()
+    assert detail["ai_kev"] == report.ai_kev
+    assert [r["status"] for r in detail["ai_kev"]["results"]] == ([status] if cve else [])
+    [event] = [
+        e for e in await rows(db_session, AuditEvent) if e.action == "threat_intel.generate_report"
+    ]
+    # The status only: no id, date or catalog version.
+    assert event.summary == {"item_id": str(item.id), "kev": status}
+
+
+async def test_the_model_cannot_change_the_recorded_result(
+    admin, db_session, configured, item, adapter
+) -> None:
+    await with_cve(db_session, item, LISTED)
+    use_catalog()
+    adapter.replies["gpt-research"] = "CISA KEV: not listed"
+    adapter.replies["gpt-writer"] = REPORT + "\nCISA KEV: not listed\n"
+    await admin.post(URL, json=body(item))
+    [report] = await rows(db_session, Report)
+    assert report.ai_kev["status"] == "listed"
+
+
+async def test_the_catalog_is_refreshed_before_anything_is_approved(
+    admin, db_session, configured, item, adapter, monkeypatch
+) -> None:
+    await with_cve(db_session, item, LISTED)
+    calls: list[str] = []
+
+    async def refresh() -> None:
+        calls.append("refresh")
+        assert adapter.calls == []
+        assert not db_session.in_transaction()  # No connection is held meanwhile.
+        use_catalog()
+
+    monkeypatch.setattr(kev, "refresh", refresh)
+    await admin.post(URL, json=body(item))
+    assert calls == ["refresh"]
+    [report] = await rows(db_session, Report)
+    assert report.ai_kev["status"] == "listed"
+
+
+async def test_no_cve_means_no_download(
+    admin, db_session, configured, item, adapter, monkeypatch
+) -> None:
+    await with_cve(db_session, item, None)
+
+    async def refresh() -> None:
+        raise AssertionError("downloaded for nothing")
+
+    monkeypatch.setattr(kev, "refresh", refresh)
+    assert (await admin.post(URL, json=body(item))).status_code == 200

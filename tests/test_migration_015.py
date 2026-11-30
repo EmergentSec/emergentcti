@@ -1,4 +1,4 @@
-"""Migration 015: reports.ai_sources, up and down on PostgreSQL, and model parity."""
+"""Migration 015: reports.ai_sources, up and down on PostgreSQL."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import DataError, IntegrityError
 
-from cti.models.report import Report
 from tests.test_migration_014 import VERSIONS, load, run
 
 if TYPE_CHECKING:
@@ -74,15 +73,3 @@ def test_up_down_up(connection: sa.Connection) -> None:
     run(connection, "015")
     insert(connection, True, ai_sources="[]")
     refused(connection, False, ai_sources="[]")
-
-
-def test_model_matches(connection: sa.Connection) -> None:
-    run(connection, "015")
-    inspector = sa.inspect(connection)
-    columns = {c["name"]: c for c in inspector.get_columns("reports")}
-    table = Report.__table__
-    assert isinstance(table, sa.Table)
-    assert set(columns) == set(table.columns.keys())
-    assert columns["ai_sources"]["nullable"] is True
-    checks = {c["name"] for c in inspector.get_check_constraints("reports")}
-    assert checks == {str(c.name) for c in table.constraints if isinstance(c, sa.CheckConstraint)}

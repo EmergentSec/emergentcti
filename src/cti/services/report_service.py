@@ -4,7 +4,7 @@ import hashlib
 import unicodedata
 from datetime import datetime, time, timedelta
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from sqlalchemy import delete, func, insert, or_, select
@@ -137,8 +137,9 @@ async def create_report(
     *,
     created_by_id: uuid.UUID | None,
     ai_sources: Sequence[str] | None = None,
+    ai_kev: dict[str, Any] | None = None,
 ) -> Report:
-    """``ai_sources`` is server-recorded provenance: no request schema carries it."""
+    """``ai_sources`` and ``ai_kev`` are server-recorded: no request schema has them."""
     values = data.model_dump()
     if values.get("tlp") is not None:
         values["tlp"] = values["tlp"].value
@@ -146,6 +147,7 @@ async def create_report(
         **values,
         created_by_id=created_by_id,
         ai_sources=None if ai_sources is None else list(ai_sources),
+        ai_kev=ai_kev,
     )
     db.add(report)
     await db.flush()
@@ -163,9 +165,9 @@ def _validate_merged_ai_provenance(report: Report, updates: dict[str, object]) -
     )
     if not is_ai_generated and any(value is not None for value in provenance):
         raise ReportValidationError("ai_* fields require is_ai_generated=true")
-    if not is_ai_generated and report.ai_sources is not None:
+    if not is_ai_generated and (report.ai_sources is not None or report.ai_kev is not None):
         raise ReportValidationError(
-            "A report with recorded research sources stays marked as AI-generated"
+            "A report with recorded sources or KEV status stays marked as AI-generated"
         )
 
 
