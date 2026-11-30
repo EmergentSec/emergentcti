@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,7 +17,7 @@ from sqlalchemy import select
 from cti.core.config import get_settings
 from cti.models.audit import AuditEvent
 from cti.models.threat_intel import ThreatIntelItem
-from cti.services.threat_intel import feed_aggregator, pipeline
+from cti.services.threat_intel import feed_aggregator, feed_sandbox, pipeline
 from tests.policy_helpers import non_admin_client
 
 if TYPE_CHECKING:
@@ -22,6 +25,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
     from httpx import AsyncClient
+    from pytest_httpx import HTTPXMock
     from sqlalchemy.ext.asyncio import AsyncSession
 
 BASE = "/api/v1/threat-intel"
@@ -329,6 +333,119 @@ async def test_cancelled_fetch_keeps_the_guard_until_its_thread_ends(
             return
         await asyncio.sleep(0.02)
     pytest.fail("guard was never released")
+
+
+SLOW_URL = "https://slow.example/rss"
+NEXT_URL = "https://next.example/rss"
+#: Keeps feedparser in one regex for minutes.
+SLOW_FEED = (
+    b'<rss><channel><item><title>x</title><description>&lt;p style="'
+    + b" " * 400_000
+    + b'"&gt;</description></item></channel></rss>'
+)
+NEXT_FEED = "<rss><channel><item><title>Next</title></item></channel></rss>"
+
+
+async def wait_for(condition: Callable[[], object]) -> None:
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.02)
+
+
+def guard_is_free() -> bool:
+    if free := pipeline._FETCH_GUARD.acquire(blocking=False):
+        pipeline._FETCH_GUARD.release()
+    return free
+
+
+@pytest.fixture
+def slow_feeds(data_dir: Path, httpx_mock: HTTPXMock) -> HTTPXMock:
+    """A feed that keeps the real parser busy, then one that must not be read."""
+    feeds = [{"name": "Slow", "url": SLOW_URL}, {"name": "Next", "url": NEXT_URL}]
+    (data_dir / "config.json").write_text(
+        json.dumps({"state_file": "state.json", "rss_feeds": feeds})
+    )
+    httpx_mock.add_response(url=SLOW_URL, content=SLOW_FEED)
+    httpx_mock.add_response(url=NEXT_URL, text=NEXT_FEED, is_optional=True)
+    return httpx_mock
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the parser's limits are Linux's")
+@pytest.mark.parametrize("through", ["collect_feeds", "route", "timeout"])
+async def test_giving_up_kills_the_parser_and_saves_nothing(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    data_dir: Path,
+    slow_feeds: HTTPXMock,
+    caplog: pytest.LogCaptureFixture,
+    through: str,
+) -> None:
+    async def timed() -> None:
+        async with asyncio.timeout(1.5):
+            await collect()
+
+    request: Any = client.post(f"{BASE}/fetch") if through == "route" else collect()
+    if through == "timeout":
+        request.close()
+        request = timed()
+    task = asyncio.create_task(request)
+    await wait_for(lambda: feed_sandbox._running)
+    [child] = feed_sandbox._running
+    if through != "timeout":
+        task.cancel()
+    with pytest.raises(TimeoutError if through == "timeout" else asyncio.CancelledError):
+        await task
+    started = time.monotonic()
+    await wait_for(guard_is_free)
+    assert time.monotonic() - started < 3  # Not the parser's deadline.
+
+    assert child.returncode == -signal.SIGKILL  # Killed, and reaped.
+    assert not feed_sandbox._running
+    assert [str(r.url) for r in slow_feeds.get_requests()] == [SLOW_URL]
+    assert sorted(path.name for path in data_dir.iterdir()) == ["config.json"]
+    assert (await db_session.scalars(select(ThreatIntelItem))).all() == []
+    assert "Abandoned feed fetch failed" not in caplog.text
+
+    # Nothing was marked seen: the next run returns everything.
+    slow_feeds.add_response(url=SLOW_URL, text=NEXT_FEED.replace("Next", "Slow"))
+    body = (await client.post(f"{BASE}/fetch")).json()
+    assert {item["title"] for item in body["items"]} == {"Slow", "Next"}
+
+
+async def test_giving_up_before_the_aggregator_exists_reads_no_feed(
+    data_dir: Path, httpx_mock: HTTPXMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = threading.Event(), threading.Event()
+    resolve = pipeline.resolve_paths
+
+    def blocked(**kwargs: Any) -> tuple[Path, Path]:
+        started.set()
+        release.wait(5)
+        return resolve(**kwargs)
+
+    (data_dir / "config.json").write_text(json.dumps({"rss_feeds": [{"url": NEXT_URL}]}))
+    monkeypatch.setattr(pipeline, "resolve_paths", blocked)
+    task = asyncio.create_task(collect())
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    await wait_for(guard_is_free)
+    assert httpx_mock.get_requests() == []
+    assert sorted(path.name for path in data_dir.iterdir()) == ["config.json"]
+
+
+async def test_normal_run_through_the_parser_saves_state(
+    client: AsyncClient, data_dir: Path, httpx_mock: HTTPXMock
+) -> None:
+    (data_dir / "config.json").write_text(
+        json.dumps({"state_file": "state.json", "rss_feeds": [{"url": NEXT_URL}]})
+    )
+    httpx_mock.add_response(url=NEXT_URL, text=NEXT_FEED, is_reusable=True)
+    assert (await client.post(f"{BASE}/fetch")).json()["total_items"] == 1
+    assert len(json.loads((data_dir / "state.json").read_text())["seen_items"]) == 1
+    assert (await client.post(f"{BASE}/fetch")).json()["total_items"] == 0
 
 
 @pytest.mark.parametrize("config", ["{not json", None])

@@ -38,6 +38,10 @@ class FeedAggregatorError(Exception):
     """Configuration or I/O failure in the feed aggregator."""
 
 
+class FeedAggregationCancelledError(Exception):
+    """The run was given up by :meth:`FeedAggregator.cancel`; nothing was saved."""
+
+
 def _finite_number(value: Any) -> int | float | None:
     """``value`` when it is a usable number (JSON allows NaN and Infinity), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -252,8 +256,12 @@ class FeedAggregator:
         self._cancelled = Event()
 
     def cancel(self) -> None:
-        """Stop parsing, from any thread. The aggregation then fails its remaining feeds."""
+        """Give up, from any thread: kill the parser, read no more feeds, save nothing."""
         self._cancelled.set()
+
+    def _check_cancelled(self) -> None:
+        if self._cancelled.is_set():
+            raise FeedAggregationCancelledError
 
     def _load_config(self, config_path: str) -> dict[str, Any]:
         """Load configuration from JSON file; env ``NVD_API_KEY`` overrides empty keys."""
@@ -908,6 +916,7 @@ class FeedAggregator:
 
         # Fetch from all sources
         for fetch in (self.fetch_rss_feeds, self.fetch_nvd_cves, self.fetch_vendor_advisories):
+            self._check_cancelled()
             try:
                 for item in fetch():
                     normalized = self._normalize_item(item)
@@ -915,6 +924,7 @@ class FeedAggregator:
                         all_items.append(normalized)
             except Exception as exc:
                 self.logger.error("Feed source failed: %s", type(exc).__name__)
+        self._check_cancelled()
 
         # Sort by severity and date
         severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
@@ -947,6 +957,7 @@ class FeedAggregator:
 
     def commit_state(self) -> None:
         """Save the seen IDs after ``aggregate(save_state=False)``. See :meth:`aggregate`."""
+        self._check_cancelled()
         self._save_state()
 
     @staticmethod

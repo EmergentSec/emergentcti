@@ -20,7 +20,10 @@ import feedparser
 import pytest
 
 from cti.services.threat_intel import feed_sandbox, pipeline
-from cti.services.threat_intel.feed_aggregator import FeedAggregator
+from cti.services.threat_intel.feed_aggregator import (
+    FeedAggregationCancelledError,
+    FeedAggregator,
+)
 
 if TYPE_CHECKING:
     from pytest_httpx import HTTPXMock
@@ -534,24 +537,34 @@ def test_child_that_exits_without_reading_is_handled(monkeypatch: pytest.MonkeyP
     assert feed_sandbox.parse(b"y" * 8_000_000).entries == []
 
 
-def test_cancel_kills_the_child_and_stops_later_feeds(
-    tmp_path: Path, httpx_mock: HTTPXMock
+@pytest.mark.parametrize("save_state", [True, False])
+def test_cancelled_run_raises_and_saves_nothing(
+    save_state: bool, tmp_path: Path, httpx_mock: HTTPXMock
 ) -> None:
     feeds = [{"url": SLOW_URL}, {"url": GOOD_URL}]
-    feed = aggregator(tmp_path, rss_feeds=feeds)
+    feed = aggregator(tmp_path, rss_feeds=feeds, nvd={"enabled": True})
     httpx_mock.add_response(url=SLOW_URL, content=SLOW["style"])
     before = children()
-    reports: list[dict[str, object]] = []
-    thread = threading.Thread(target=lambda: reports.append(feed.aggregate(save_state=False)))
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            feed.aggregate(save_state=save_state)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
     thread.start()
     wait_until(lambda: children() - before)
     started = time.monotonic()
     feed.cancel()
     thread.join(10)
     assert time.monotonic() - started < 3
-    assert reports[0]["items"] == []
-    assert feed.state["seen_items"] == {}
-    assert len(httpx_mock.get_requests()) == 1
+    assert [type(exc) for exc in errors] == [FeedAggregationCancelledError]
+    with pytest.raises(FeedAggregationCancelledError):
+        feed.commit_state()
+    assert not (tmp_path / "state.json").exists()
+    assert len(httpx_mock.get_requests()) == 1  # Neither the next feed nor NVD.
 
 
 def test_exception_in_the_waiting_thread_kills_the_child() -> None:

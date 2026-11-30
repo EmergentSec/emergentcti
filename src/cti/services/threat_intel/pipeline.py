@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from types import NoneType
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -32,7 +33,11 @@ from cti.schemas.ai import AiModelRole
 from cti.schemas.report import ReportCreate
 from cti.services import ai_settings_service, audit, report_service
 from cti.services.ai import feed_text, gateway, outbound
-from cti.services.threat_intel.feed_aggregator import FeedAggregator, FeedAggregatorError
+from cti.services.threat_intel.feed_aggregator import (
+    FeedAggregationCancelledError,
+    FeedAggregator,
+    FeedAggregatorError,
+)
 from cti.services.threat_intel.feed_config import (
     FeedConfigError,
     FetchedMarkings,
@@ -211,8 +216,12 @@ def fetch_feeds(
     *,
     config_path: str | None = None,
     data_dir: str | None = None,
+    on_start: Callable[[FeedAggregator], None] | None = None,
 ) -> FeedFetchResult:
-    """Blocking: run it through :func:`collect_feeds`, never on the event loop."""
+    """Blocking: run it through :func:`collect_feeds`, never on the event loop.
+
+    ``on_start`` is given the aggregator before it reads any feed.
+    """
     try:
         config, data = resolve_paths(config_path=config_path, data_dir=data_dir)
         load_config(config)
@@ -222,6 +231,8 @@ def fetch_feeds(
         state_name = Path(aggregator.state_file).name
         aggregator.state_file = data / state_name
         aggregator.state = aggregator._load_state()
+        if on_start is not None:
+            on_start(aggregator)
 
         report = aggregator.aggregate(save_state=False)
         raw_items = report.get("items", [])
@@ -281,22 +292,35 @@ def _tighter(first: str | None, second: str | None) -> str | None:
 async def collect_feeds() -> AsyncIterator[FeedFetchResult]:
     """Fetch in a worker thread; hold the guard until the caller is done.
 
-    A cancelled caller does not stop the thread, so in that case the guard is
-    released only when the thread ends. No ``AsyncSession`` enters the thread.
+    A cancelled caller cancels the aggregator, but cannot stop the thread, so the
+    guard is released only when the thread ends. No ``AsyncSession`` enters it.
     """
     if not _FETCH_GUARD.acquire(blocking=False):
         raise ThreatIntelError(409, "A feed fetch is already in progress.", "fetch_in_progress")
-    task = asyncio.ensure_future(asyncio.to_thread(fetch_feeds))
+    aggregators: list[FeedAggregator] = []
+    given_up = threading.Event()
+
+    def on_start(aggregator: FeedAggregator) -> None:
+        aggregators.append(aggregator)
+        if given_up.is_set():  # Before there was an aggregator to cancel.
+            aggregator.cancel()
+
+    task = asyncio.ensure_future(asyncio.to_thread(fetch_feeds, on_start=on_start))
     try:
         result = await asyncio.shield(task)
     except BaseException:
         if task.done():
             _FETCH_GUARD.release()
         else:
+            given_up.set()
+            for aggregator in aggregators:
+                aggregator.cancel()
 
             def release(done: asyncio.Future[FeedFetchResult]) -> None:
                 _FETCH_GUARD.release()
-                if not done.cancelled() and done.exception() is not None:
+                if not done.cancelled() and not isinstance(
+                    done.exception(), (NoneType, FeedAggregationCancelledError)
+                ):
                     logger.error("Abandoned feed fetch failed")
 
             task.add_done_callback(release)
